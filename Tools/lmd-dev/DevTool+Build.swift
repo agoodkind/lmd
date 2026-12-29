@@ -60,33 +60,20 @@ extension DevTool {
     return merged
   }
 
-  private func swiftPackageEnvironment(extra: [String: String] = [:]) -> [String: String] {
-    let mlxCheckoutPath = patchedSwiftLM.appendingPathComponent("mlx-swift").path
-    let overrides = mergedCxxPrefixMapEnvironment(
-      base: extra,
-      mapping: "\(mlxCheckoutPath)=/^mlx-swift"
-    )
-    return mergedProcessEnvironment(overrides)
-  }
+  func swiftPackageEnvironment(extra: [String: String] = [:]) -> [String: String] {
+    var settings = mergedProcessEnvironment(extra)
+    let mlxPath = patchedSwiftLM.appendingPathComponent("mlx-swift").path
+    let maps = "SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS"
+    let existing = settings[maps, default: ""].trimmingCharacters(in: .whitespacesAndNewlines)
+    let mapping = "\(mlxPath)=/^mlx-swift"
+    settings[maps] = existing.isEmpty ? mapping : "\(mapping)\n\(existing)"
 
-  /// Append one `old=new` C++ CAS prefix mapping to `SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS`
-  /// without discarding any mappings already set in `base` or the process environment.
-  func mergedCxxPrefixMapEnvironment(
-    base: [String: String],
-    mapping: String
-  ) -> [String: String] {
-    var merged = base
-    let existing =
-      base["SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS"]
-      ?? ProcessInfo.processInfo.environment["SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS"]
-      ?? ""
-    let trimmedExisting = existing.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmedExisting.isEmpty {
-      merged["SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS"] = mapping
-    } else {
-      merged["SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS"] = "\(mapping)\n\(trimmedExisting)"
+    if settings["SWIFT_MK_BUILD_CACHE", default: ""].isEmpty,
+      executableOnPath("ccache", in: settings) != nil
+    {
+      settings["SWIFT_MK_BUILD_CACHE"] = "ccache"
     }
-    return merged
+    return settings
   }
 
   /// SwiftPM build of every product. Outputs land at
@@ -250,7 +237,6 @@ extension DevTool {
 
   func install(configuration: String) throws {
     Output.debug("install configuration=\(configuration)")
-    try build(configuration: configuration)
     let sourceDirectory = buildDirectory(configuration: configuration)
     let binDirectory = prefixDirectory().appendingPathComponent("bin")
     try fileManager.createDirectory(at: binDirectory, withIntermediateDirectories: true)
@@ -325,12 +311,10 @@ extension DevTool {
   }
 
   func runBuiltBinary(_ name: String) throws {
-    try build(configuration: "Release")
     try runPassthrough(releaseBuildDirectory().appendingPathComponent(name).path, [])
   }
 
   func runBuiltCommand(_ arguments: [String]) throws {
-    try build(configuration: "Release")
     try runPassthrough(releaseBuildDirectory().appendingPathComponent("lmd").path, arguments)
   }
 }

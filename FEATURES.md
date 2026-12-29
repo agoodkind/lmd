@@ -698,6 +698,7 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | Homebrew formula template | Merged |
 | Complete native inference regression matrix | **WIP** |
 | Compare trained embedding models with full-precision reference vectors | **WIP** |
+| Check document order and scores with trained rerankers | Merged |
 | Cross-engine correctness and performance verification | **WIP** |
 
 ## Hardware testing

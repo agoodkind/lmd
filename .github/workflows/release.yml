@@ -42,7 +42,6 @@ jobs:
       release-track: ${{ github.event_name == 'workflow_dispatch' && inputs.release-track || '' }}
       release-on-merge: stable
       brew-packages: ccache cmake
-      make-args: "SWIFT_MK_BUILD_CACHE=ccache SWIFT_MK_DEV_DIR=.swift-makefile"
       # lmd ships bare CLI binaries: lmd-dev notarizes its own zip inside the
       # build hook (a zip of bare binaries cannot be stapled), so the shared
       # notarize step is disabled; the pattern still drives attestation.
@@ -56,5 +55,4 @@ jobs:
         Products/.swiftlm-built-sha
         Derived
         Products/Build
-        .swift-makefile/swiftcheck/.build
     secrets: inherit

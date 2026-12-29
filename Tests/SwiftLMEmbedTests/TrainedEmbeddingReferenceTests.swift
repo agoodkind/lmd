@@ -30,25 +30,31 @@ final class TrainedEmbeddingReferenceTests: XCTestCase {
       try Self.convert(
         URL(fileURLWithPath: model.source, isDirectory: true),
         to: URL(fileURLWithPath: model.converted, isDirectory: true))
-      let reference = try await Device.withDefaultDevice(.cpu) {
-        try await Self.embedSerially(plan.inputs, model: model)
+      for device in [Device.cpu, Device.gpu] {
+        for precision in [Precision.float32, .bfloat16] {
+          try await Device.withDefaultDevice(device) {
+            try await Self.export(plan.inputs, model: model, device: device, precision: precision)
+          }
+        }
       }
-      let encoder = JSONEncoder()
-      encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-      try encoder.encode(reference).write(
-        to: URL(fileURLWithPath: model.output), options: .withoutOverwriting)
     }
   }
 
-  private static func embedSerially(_ inputs: [String], model: Plan.Model) async throws
-    -> Reference
-  {
-    let name = URL(fileURLWithPath: model.converted).lastPathComponent
-    let descriptor = ModelDescriptor(
-      id: model.id, displayName: name, path: model.converted, kind: .embedding)
+  private enum Precision: String {
+    case float32, bfloat16
+  }
+
+  private static func export(
+    _ inputs: [String], model: Plan.Model, device: Device, precision: Precision
+  ) async throws {
+    let path = precision == .float32 ? model.converted : model.source
+    let name = URL(fileURLWithPath: path).lastPathComponent
+    let descriptor = ModelDescriptor(id: model.id, displayName: name, path: path, kind: .embedding)
     let backend = MLXEmbeddingBackend(descriptor: descriptor)
     try await backend.launch()
     defer { backend.shutdown() }
+
+    let processor = device.deviceType == .cpu ? "cpu" : "gpu"
     var vectors: [[Float]] = []
     var tokens: [Int] = []
     for input in inputs {
@@ -59,8 +65,25 @@ final class TrainedEmbeddingReferenceTests: XCTestCase {
       vectors.append(row)
       tokens.append(result.realTokens)
     }
-    return Reference(
-      model: model.id, dtype: "float32", device: "cpu", vectors: vectors, promptTokens: tokens)
+    let batch = try await backend.embed(inputs: inputs)
+    guard case .vectors(let rows) = batch.output, rows.count == inputs.count,
+      batch.realTokens == tokens.reduce(0, +)
+    else { throw ExportError.unexpectedOutput(model.id) }
+    let reference = Reference(
+      model: model.id,
+      dtype: precision.rawValue,
+      device: processor,
+      vectors: vectors,
+      batchVectors: rows,
+      promptTokens: tokens)
+    let file = URL(fileURLWithPath: model.output)
+    let suffix = "\(processor)-\(precision.rawValue).json"
+    let destination =
+      precision == .float32 && device.deviceType == .cpu
+      ? file : file.deletingPathExtension().appendingPathExtension(suffix)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    try encoder.encode(reference).write(to: destination, options: .withoutOverwriting)
   }
 
   private static func convert(_ source: URL, to destination: URL) throws {
@@ -103,10 +126,12 @@ final class TrainedEmbeddingReferenceTests: XCTestCase {
     let dtype: String
     let device: String
     let vectors: [[Float]]
+    let batchVectors: [[Float]]
     let promptTokens: [Int]
 
     enum CodingKeys: String, CodingKey {
       case model, dtype, device, vectors
+      case batchVectors = "batch_vectors"
       case promptTokens = "prompt_tokens"
     }
   }

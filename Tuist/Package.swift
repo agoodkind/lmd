@@ -7,6 +7,7 @@
 //  Copyright © 2026, all rights reserved.
 //
 
+import Foundation
 import PackageDescription
 
 #if TUIST
@@ -25,6 +26,10 @@ import PackageDescription
   )
 #endif
 
+let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+let swiftLM = root.appendingPathComponent("Products/Patched/SwiftLM")
+let packages = root.appendingPathComponent("Packages")
+
 let package = Package(
   name: "LMDDependencies",
   platforms: [.macOS(.v14)],
@@ -40,11 +45,11 @@ let package = Package(
     .package(url: "https://github.com/apple/swift-metrics.git", from: "2.5.0"),
     .package(url: "https://github.com/apple/swift-distributed-tracing.git", from: "1.1.0"),
     .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.2.0"),
-    .package(path: "../Products/Patched/SwiftLM/mlx-swift-lm"),
-    .package(path: "../Products/Patched/SwiftLM/mlx-swift"),
-    .package(path: "../Packages/LMDGGUF"),
-    .package(path: "../Packages/LMDModels"),
-    .package(path: "../Packages/LMDWeights"),
+    .package(path: swiftLM.appendingPathComponent("mlx-swift-lm").path),
+    .package(path: swiftLM.appendingPathComponent("mlx-swift").path),
+    .package(path: packages.appendingPathComponent("LMDGGUF").path),
+    .package(path: packages.appendingPathComponent("LMDModels").path),
+    .package(path: packages.appendingPathComponent("LMDWeights").path),
     .package(url: "https://github.com/huggingface/swift-huggingface.git", from: "1.0.2"),
     .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.2"),
     .package(url: "https://github.com/agoodkind/macos-smc-fan.git", branch: "main"),

@@ -10,10 +10,8 @@
 import Foundation
 import PackageDescription
 
-let root = URL(fileURLWithPath: #filePath)
-  .deletingLastPathComponent()
-  .appendingPathComponent("../../.make/dev/lmd")
-  .resolvingSymlinksInPath()
+let packages = URL(fileURLWithPath: Context.packageDirectory).deletingLastPathComponent()
+let root = packages.deletingLastPathComponent()
 
 let package = Package(
   name: "LMDModels",
@@ -22,8 +20,8 @@ let package = Package(
     .library(name: "LMDModels", targets: ["LMDModels"])
   ],
   dependencies: [
-    .package(path: root.appendingPathComponent("Packages/LMDGGUF").path),
-    .package(path: root.appendingPathComponent("Packages/LMDWeights").path),
+    .package(path: packages.appendingPathComponent("LMDGGUF").path),
+    .package(path: packages.appendingPathComponent("LMDWeights").path),
     .package(path: root.appendingPathComponent("Products/Patched/SwiftLM/mlx-swift-lm").path),
     .package(path: root.appendingPathComponent("Products/Patched/SwiftLM/mlx-swift").path),
   ],

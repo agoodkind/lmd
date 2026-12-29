@@ -55,12 +55,8 @@ struct CommandResult {
 
 // MARK: - DevTool
 
-// `@unchecked Sendable` is sound here: every stored property is an immutable `let`,
-// the type is used single-threaded by the CLI, and the only cross-concurrency use is
-// the decoupled build's `GatedBuild.run` compile closure, which `self` is captured by
-// and which runs synchronously within the same call.
-final class DevTool: @unchecked Sendable {
-  let fileManager = FileManager.default
+final class DevTool: Sendable {
+  var fileManager: FileManager { .default }
   let environment = Environment()
   let repoRoot: URL
 
@@ -97,12 +93,10 @@ final class DevTool: @unchecked Sendable {
     switch command {
     case "help", "--help", "-h":
       try help()
-    case "build":
+    case "build", "build-swiftlm", "debug":
+      throw ToolError.usage("Run make build to check lint before compiling LMD.")
+    case "compile":
       try build(configuration: configuration(from: rest.first, defaultValue: "Release"))
-    case "build-swiftlm":
-      try buildSwiftLM(configuration: configuration(from: rest.first, defaultValue: "Release"))
-    case "debug":
-      try build(configuration: "Debug")
     case "test":
       try test()
     case "test-integration":
@@ -187,13 +181,10 @@ final class DevTool: @unchecked Sendable {
     case "notary-setup":
       try notarySetup()
     case "sign":
-      try build(configuration: "Release")
       try signLocal(targets: rest)
     case "notarize":
-      try build(configuration: "Release")
       try notarizeLocal()
     case "dist":
-      try build(configuration: "Release")
       try signLocal(targets: [])
       _ = try notarize(mode: .local)
       try writeLine("[dist] artifacts: \(productsDirectory().path)")
@@ -234,19 +225,15 @@ final class DevTool: @unchecked Sendable {
   private func help() throws {
     try writeLine(
       """
+      Run make build to compile LMD and the MLX shader bundle.
+
       lmd-dev commands:
         preflight               verify Swift, Tuist, and the Metal toolchain;
                                 download the Metal toolchain if missing
-        build [Release|Debug]   SwiftPM build of every product binary, plus
-                                an Xcode build of just the MLX shader bundle
-        build-swiftlm           build the vendored SwiftLM chat binary and its
-                                metallib against lmd's resolved MLX, staged for
-                                install and release (run by the build generate hook)
         quantize-nv-embed-mxfp8 [--source PATH] [--destination PATH] [--overwrite]
                                 convert NVIDIA NV-EmbedCode weights to MX FP8
-        debug                   build every product binary in Debug
-        install [Release|Debug] build and copy to PREFIX/bin (default Release)
-        test                    run Tuist test for LMDTests
+        install [Release|Debug] copy staged products to PREFIX/bin (default Release)
+        test                    run SwiftPM tests with the MLX shader bundle
         test-integration        run integration tests against the isolated launchd test daemon
         test-daemon ACTION      drive the isolated :5401 test daemon: up, down, status, restart, logs
         smoke                   check the staged or running broker over HTTP
@@ -256,9 +243,9 @@ final class DevTool: @unchecked Sendable {
         verify-registry         compare factory keys with the pinned registry reference
         video-smoke             verify video acceptance with LMD_VIDEO_SAMPLE_FILE
         log-smoke               exercise CLI logging and check redactions
-        sign                    build and codesign product CLIs and shader bundle
-        notarize                build, sign, and notarize the staged release
-        dist                    build, sign, notarize, and write the artifact path
+        sign                    codesign product CLIs and shader bundle
+        notarize                sign and notarize the staged release
+        dist                    sign, notarize, and write the artifact path
       """
     )
   }

@@ -2,6 +2,10 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "enabledManagers": ["github-actions"],
   "dependencyDashboard": {"enabled": false},
+  "automerge": false,
+  "automergeType": "pr",
+  "automergeStrategy": "squash",
+  "platformAutomerge": true,
   "platformCommit": "enabled",
   "packageRules": [
     {
@@ -12,6 +16,15 @@
       "matchDepTypes": ["container"],
       "matchPackageNames": ["swift"],
       "pinDigests": true
+    },
+    {
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "additionalBranchPrefix": "major-"
+    },
+    {
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "automerge": true
     }
   ]
 }

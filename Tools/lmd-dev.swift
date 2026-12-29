@@ -8,21 +8,64 @@ let quantizationCommandName = "quantize-nv-embed-mxfp8"
 let quantizationTraitName = "ModelQuantization"
 let quantizationScratchDirectoryName = ".build-quantize"
 
-func environmentArguments(_ key: String) -> [String] {
-  let environmentValue = ProcessInfo.processInfo.environment[key] ?? ""
-  return environmentValue.split(whereSeparator: \.isWhitespace).map(String.init)
+enum Output {
+  static func error(_ message: String) {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+  }
 }
 
-func swiftBuildArguments(
-  packagePath: String,
-  cacheArguments: [String],
-  additionalArguments: [String]
-) -> [String] {
-  var arguments = ["swift", "build"]
-  arguments.append(contentsOf: cacheArguments)
-  arguments.append(contentsOf: ["--package-path", packagePath])
-  arguments.append(contentsOf: additionalArguments)
-  return arguments
+func runTool(
+  _ executable: URL,
+  arguments: [String],
+  captureOutput: Bool = false
+) throws -> String {
+  let process = Process()
+  process.executableURL = executable
+  process.arguments = arguments
+  let pipe = captureOutput ? Pipe() : nil
+  if let pipe {
+    process.standardOutput = pipe
+  }
+  try process.run()
+  let output = pipe?.fileHandleForReading.readDataToEndOfFile() ?? Data()
+  process.waitUntilExit()
+  guard process.terminationStatus == 0 else {
+    Output.error(
+      "tool.failed name=\(executable.lastPathComponent) status=\(process.terminationStatus)")
+    FileHandle.standardError.write(output)
+    throw NSError(domain: executable.lastPathComponent, code: Int(process.terminationStatus))
+  }
+  guard let text = String(data: output, encoding: .utf8) else {
+    throw CocoaError(.fileReadInapplicableStringEncoding)
+  }
+  return text.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func buildTool(in package: URL, quantization: Bool) throws -> URL {
+  let path = ProcessInfo.processInfo.environment["SWIFT_MK_BIN"] ?? ".make/swift-mk"
+  guard FileManager.default.isExecutableFile(atPath: path) else {
+    throw NSError(
+      domain: "Run make swift-mk-bin before launching lmd-dev.", code: Int(ENOENT))
+  }
+  let engine = URL(fileURLWithPath: path)
+  let arguments = [
+    "toolchain", "swiftpm", "build", "--package-path", package.path, "--product", toolProductName,
+    "--",
+  ]
+  var options: [String] = []
+  if quantization {
+    options = [
+      "--traits", quantizationTraitName,
+      "--scratch-path", package.appendingPathComponent(quantizationScratchDirectoryName).path,
+    ]
+  }
+  _ = try runTool(engine, arguments: arguments + options)
+  let directory = try runTool(
+    engine, arguments: arguments + options + ["--show-bin-path"], captureOutput: true)
+  guard !directory.isEmpty else {
+    throw NSError(domain: "SwiftPM did not report a binary directory.", code: Int(ENOENT))
+  }
+  return URL(fileURLWithPath: directory).appendingPathComponent(toolProductName)
 }
 
 func modificationDate(atPath path: String, fileManager: FileManager) -> Date? {
@@ -104,80 +147,7 @@ do {
   {
     toolBinary = cachedBinary
   } else {
-    var cacheArguments = environmentArguments("SWIFT_MK_SWIFTPM_CACHE_ARGS")
-    if let swiftMkBin = ProcessInfo.processInfo.environment["SWIFT_MK_BIN"],
-      !swiftMkBin.isEmpty,
-      fileManager.isExecutableFile(atPath: swiftMkBin)
-    {
-      let cacheArgsProcess = Process()
-      let cacheArgsPipe = Pipe()
-      cacheArgsProcess.executableURL = URL(fileURLWithPath: swiftMkBin)
-      cacheArgsProcess.arguments = [
-        "toolchain", "swiftpm", "cache-args", "--package-path", toolsPackageDirectory.path,
-      ]
-      cacheArgsProcess.currentDirectoryURL = currentDirectoryURL
-      cacheArgsProcess.environment = ProcessInfo.processInfo.environment
-      cacheArgsProcess.standardOutput = cacheArgsPipe
-      cacheArgsProcess.standardError = FileHandle.nullDevice
-      try cacheArgsProcess.run()
-      cacheArgsProcess.waitUntilExit()
-      if cacheArgsProcess.terminationStatus == 0 {
-        let data = cacheArgsPipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: data, encoding: .utf8) ?? ""
-        cacheArguments =
-          output.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
-      }
-    }
-    var traitArguments: [String] = []
-    if isQuantization {
-      let quantizeScratchPath = toolsPackageDirectory.appendingPathComponent(
-        quantizationScratchDirectoryName
-      ).path
-      traitArguments = [
-        "--traits", quantizationTraitName,
-        "--scratch-path", quantizeScratchPath,
-      ]
-    }
-
-    let buildProcess = Process()
-    buildProcess.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    buildProcess.arguments = swiftBuildArguments(
-      packagePath: toolsPackageDirectory.path,
-      cacheArguments: cacheArguments,
-      additionalArguments: traitArguments + ["--product", toolProductName]
-    )
-    buildProcess.currentDirectoryURL = currentDirectoryURL
-    buildProcess.environment = ProcessInfo.processInfo.environment
-    try buildProcess.run()
-    buildProcess.waitUntilExit()
-    guard buildProcess.terminationStatus == 0 else {
-      throw NSError(domain: "LmdDevWrapper", code: Int(buildProcess.terminationStatus))
-    }
-
-    let binPathProcess = Process()
-    let outputPipe = Pipe()
-    binPathProcess.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    binPathProcess.arguments = swiftBuildArguments(
-      packagePath: toolsPackageDirectory.path,
-      cacheArguments: cacheArguments,
-      additionalArguments: traitArguments + ["--show-bin-path"]
-    )
-    binPathProcess.currentDirectoryURL = currentDirectoryURL
-    binPathProcess.environment = ProcessInfo.processInfo.environment
-    binPathProcess.standardOutput = outputPipe
-    binPathProcess.standardError = FileHandle.standardError
-    try binPathProcess.run()
-    binPathProcess.waitUntilExit()
-
-    let binPathData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-    let binPath =
-      String(data: binPathData, encoding: .utf8)?
-      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    guard binPathProcess.terminationStatus == 0, !binPath.isEmpty else {
-      throw NSError(domain: "LmdDevWrapper", code: Int(binPathProcess.terminationStatus))
-    }
-
-    toolBinary = URL(fileURLWithPath: binPath).appendingPathComponent(toolProductName)
+    toolBinary = try buildTool(in: toolsPackageDirectory, quantization: isQuantization)
     if !isQuantization {
       let productsDir = currentDirectoryURL.appendingPathComponent("Products")
       try fileManager.createDirectory(at: productsDir, withIntermediateDirectories: true)
@@ -185,25 +155,8 @@ do {
       try (toolBinary.path + "\n").write(to: stampURL, atomically: true, encoding: .utf8)
     }
   }
-  let toolProcess = Process()
-  toolProcess.executableURL = toolBinary
-  toolProcess.arguments = forwardedArguments
-  toolProcess.currentDirectoryURL = currentDirectoryURL
-  toolProcess.environment = ProcessInfo.processInfo.environment
-  try toolProcess.run()
-  toolProcess.waitUntilExit()
-  guard toolProcess.terminationStatus == 0 else {
-    let renderedCommand = ([toolBinary.path] + forwardedArguments).joined(separator: " ")
-    throw NSError(
-      domain: "LmdDevWrapper",
-      code: Int(toolProcess.terminationStatus),
-      userInfo: [
-        NSLocalizedDescriptionKey:
-          "\(renderedCommand) failed with status \(toolProcess.terminationStatus)"
-      ]
-    )
-  }
+  _ = try runTool(toolBinary, arguments: forwardedArguments)
 } catch {
-  FileHandle.standardError.write(Data("failed to start lmd-dev: \(error)\n".utf8))
-  throw error
+  Output.error("lmd-dev failed: \(error)")
+  exit(EXIT_FAILURE)
 }

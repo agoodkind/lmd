@@ -32,7 +32,7 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
 
   @Option(
     name: .long,
-    help: "Checkpoint store manifest. Required to select the trained-embeddings suite.")
+    help: "Checkpoint store manifest. Required to select trained suites.")
   var checkpoints: String?
 
   @Option(

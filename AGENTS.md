@@ -18,8 +18,8 @@ Edit the source of truth, not this file.
 |---|---|
 | SwiftPM targets, dependencies, Swift language modes | `Package.swift` |
 | Tuist project (Xcode workspace, used only for `default.metallib`) | `Project.swift`, `Tuist.swift`, `Tuist/Package.swift` |
-| Build, test, lint, install, sign, notarize implementation | `Tools/lmd-dev.swift` |
-| Build, test, lint, install, sign, notarize entry points | `Makefile` (thin aliases over `Tools/lmd-dev.swift`) |
+| Build, test, install, sign, notarize implementation | [LMD developer tool](Tools/lmd-dev/) |
+| Build and lint entry points | [Makefile](Makefile) and the shared swift-mk binary |
 | Local-machine signing config (gitignored) | `config/signing.env` (template: `config/signing.env.example`) |
 | SwiftLM chat backend | [Dependency preparation](Tools/prepare-sources/main.swift) and [SwiftLM build](Tools/lmd-dev/DevTool+SwiftLM.swift) |
 | LaunchAgent plist | `deploy/io.goodkind.lmd.serve.plist.example` |
@@ -90,9 +90,9 @@ CI runs on the GitHub macOS runner that bundles the Xcode release matching `swif
 
 - SwiftPM (`swift build -c release`) links `swift-nio` with the resilient layout the Swift runtime expects, but cannot compile `.metal` shaders.
 - Tuist with xcodebuild compiles `.metal` into `default.metallib` inside `mlx-swift_Cmlx.bundle`, but produces executables that crash on the first socket allocation. The crash is `swift_allocObject` with null `ManagedAtomic<Bool>` metadata; see vapor/vapor#3369.
-- `Tools/lmd-dev.swift` orchestrates both, then stages the SwiftPM binaries and the Xcode-built bundle into `Products/Build/Release/`. `make install` reads only from that staging directory.
+- The engine runs lint before calling `lmd-dev compile`. The tool stages the SwiftPM binaries and Metal bundle under `Products/Build/` for the selected configuration. The install command copies the staged products.
 
-`make debug` runs the SwiftPM half only, producing unoptimized binaries with no metallib refresh. `make test` runs the full suite through Tuist. There is no aggregate `make check` target; the CI workflow defines the canonical battery of build, test, and smoke.
+`make debug` builds the Debug configuration. `make test` runs the developer tool tests and the SwiftPM suite with the Metal library.
 
 ## 5. Logging policy
 
@@ -154,7 +154,7 @@ Any code path that can exceed roughly 50ms of wall time brackets itself with `OS
 
 ### 5.7 Verification
 
-The lint gates check the owned Swift sources, meaning `Sources`, `Tests`, and `Tools/lmd-dev` as listed in `SWIFT_SOURCE_ROOTS`, against the repo's shared SwiftLint, format, dead-code, and swiftcheck rules. They must exit clean before any commit that modifies Swift files.
+Run `make check` before committing Swift changes. The engine selects tracked and unignored Swift files from Git. The build also checks target membership and unused code.
 
 ## 6. Concurrency
 
@@ -173,9 +173,9 @@ Older Swift point releases enforce this more strictly than newer ones, so a clea
 
 Two parallel pipelines share one identity and one team, and both run through `Tools/lmd-dev.swift`.
 
-For local builds, `make dist` runs `make build`, then `lmd-dev sign`, then `lmd-dev notarize`. It reads identity, team, bundle prefix, and notary keychain profile from `config/signing.env`. Create the keychain profile once with `make notary-setup`.
+For local builds, `make dist` compiles the Release products, signs them and notarizes the archive. The command reads signing settings from `config/signing.env`. Create the keychain profile once with `make notary-setup`.
 
-In CI, `.github/workflows/release.yml` runs on every push to `main` and supports manual dispatch. It imports a single-identity `.p12` from secrets into a temporary keychain with `lmd-dev ci-import-cert`, signs with `lmd-dev ci-sign`, and notarizes with `lmd-dev ci-notarize` using App Store Connect API key credentials. Main pushes publish stable releases with UTC calendar tags in `yy.m.d` form. If that day's base tag exists, the workflow appends the next `-rN` revision. Manual dispatch can instead select a prerelease, tagged `<yy.m.d>-pre.<YYYYMMDDHHmm>+<sha>`. Each release attaches the notarized zip.
+The release workflow runs on every push to `main` and supports manual dispatch. The engine imports the Developer ID certificate into a temporary keychain. `lmd-dev ci-release` signs the binaries and notarizes the archive with App Store Connect credentials. Main pushes publish stable releases with UTC calendar tags in `yy.m.d` form. If that day's base tag exists, the workflow appends the next `-rN` revision. Manual dispatch can instead select a prerelease, tagged `<yy.m.d>-pre.<YYYYMMDDHHmm>+<sha>`. Each release attaches the notarized zip.
 
 Bare CLI binaries cannot run `stapler staple`, which causes first-launch Gatekeeper checks to query Apple servers over the network. Wrapping into a `.pkg` would allow offline distribution, and that remains an open task.
 
@@ -292,3 +292,11 @@ Test examples:
 3. Read `.github/workflows/*.yml` for the canonical CI commands.
 4. Read `Documentation/Plans/*.md` for the latest design intent on the subsystem you are modifying.
 5. Re-read this file and find the rule you were about to violate.
+
+<!-- swift-mk:begin -->
+## Build in a new worktree
+
+1. Run `make build` in the Swift project directory.
+2. If the build reports a missing setting, set it in the shell environment and rerun the command.
+3. Do not edit the [Makefile](Makefile) or skip lint to work around a missing setting.
+<!-- swift-mk:end -->
