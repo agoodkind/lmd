@@ -47,6 +47,11 @@ extension MLXServer {
       throw ValidationError("Qwen4 MoE requires uncompressed indexer history. Omit --kv-bits.")
     }
     if !gguf { try validateStreamedSafetensors(for: architecture) }
+    if streamExperts, vision {
+      guard !gguf, type == "qwen4_moe", architecture.supportsVision, !noVision else {
+        throw ValidationError("Select Qwen4 MoE vision safetensors to stream experts with images.")
+      }
+    }
     let selected = try autoSelectVision(for: architecture)
     if inference.nvfp4KV {
       guard indexed else {
@@ -60,7 +65,7 @@ extension MLXServer {
   }
 
   func allowsTextFallback(for architecture: ModelArchitectureInfo, gguf: Bool) -> Bool {
-    !gguf && !vision && !mtp && !dflash
+    !gguf && !vision && !mtp && !dflash && !streamExperts
       && !architecture.isDeepseekOCR && !architecture.isGlm4V && !architecture.isGlm4VMoE
       && !Self.isDeepSeekV41(architecture.modelType) && architecture.inklingContextLimit == nil
       && architecture.qwen3OmniContextLimit == nil
@@ -212,7 +217,14 @@ extension MLXServer {
   }
 
   private func generationVision(_ architecture: ModelArchitectureInfo) throws -> Bool {
-    if streamExperts { return false }
+    if streamExperts {
+      guard !noVision, architecture.modelType == "qwen4_moe", architecture.supportsVision
+      else { return false }
+      guard inference.attentionFormat == nil, !mtp, !dflash else {
+        throw ValidationError("Use native attention without drafts for Qwen4 vision streaming.")
+      }
+      return true
+    }
     if inference.activeKVDiskMB != nil, architecture.supportsVision, !noVision {
       throw ValidationError("Select the text model with --no-vision for --active-kv-disk-mb.")
     }

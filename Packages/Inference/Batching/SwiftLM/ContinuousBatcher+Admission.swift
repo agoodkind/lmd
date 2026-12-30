@@ -35,7 +35,7 @@ extension ContinuousBatcher {
       let cache = try context.model.newCache(parameters: parameters)
       let streamed = (context.model as? Qwen4MoEModel)?.expertStreaming != nil
       let indexed =
-        streamed || context.model is Qwen4MoE ? Qwen4PromptState(cache) : nil
+        streamed || context.model.usesQwen4VisionTurns ? Qwen4PromptState(cache) : nil
       guard let mode = mode(context, cache: cache, indexed: indexed) else { return nil }
       let (scope, hybrid) = mode
       let row = Row(

@@ -256,8 +256,13 @@ extension MLXServer {
     gguf: GGUFCheckpoint?,
     progress: (@Sendable (Progress) -> Void)? = nil
   ) async throws -> ModelContainer {
-    guard !streamExperts else {
-      throw ValidationError("Load the text model with --no-vision to stream experts.")
+    if streamExperts {
+      let resolved = try await resolve(
+        configuration: configuration, from: downloader, useLatest: false
+      ) { progress?($0) }
+      let context = try await Qwen4MoEVisionModel.loadStreaming(
+        configuration: resolved, using: tokenizerLoader)
+      return ModelContainer(context: context)
     }
     if let gguf {
       return try await GGUFVision.loadContainer(from: gguf.url, using: tokenizerLoader)
@@ -323,11 +328,9 @@ extension MLXServer {
 
   func validateExpertOptions() throws {
     guard streamExperts else { return }
-    guard !inference.preemption, !ssdPrefetch,
-      !vision, !audio, dflash || draftModel == nil
-    else {
+    guard !inference.preemption, !ssdPrefetch, !audio, dflash || draftModel == nil else {
       throw ValidationError(
-        "Use text slots without preemption, prefetch or a standard draft.")
+        "Stream experts without audio, preemption, prefetch or a standard draft.")
     }
     if mtp {
       guard mtpAssistantModel == nil, inference.kvBits == nil, inference.attentionFormat != .nvfp4,

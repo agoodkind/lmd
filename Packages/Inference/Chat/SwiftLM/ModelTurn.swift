@@ -8,7 +8,7 @@
 
 import AppLogger
 import MLXLMCommon
-import MLXVLM
+
 import os
 
 private let log = AppLogger.logger(category: "ModelTurn")
@@ -23,7 +23,7 @@ final class ModelTurn: Sendable {
   private let current = OSAllocatedUnfairLock<AsyncStream<Void>.Continuation?>(initialState: nil)
 
   init?(_ container: ModelContainer, model: any LanguageModel) {
-    guard model is Qwen4MoE else { return nil }
+    guard model.usesQwen4VisionTurns else { return nil }
     self.container = container
   }
 

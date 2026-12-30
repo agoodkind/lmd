@@ -7,6 +7,7 @@
 //
 
 import AppLogger
+import LMDModels
 import LMDServing
 import MLX
 import MLXLLM
@@ -50,7 +51,7 @@ final class RestoredPrompt {
     }
 
     let turnID = context.tokenizer.convertTokenToId("<|im_start|>")
-    let indexed = context.model is Qwen4MoEModel || context.model is Qwen4MoE
+    let indexed = context.model is Qwen4MoEModel || context.model.usesQwen4VisionTurns
     let qwen = indexed ? Qwen4PromptState(layers) : nil
     let policy = request.reusePolicy(
       context.model, layers: qwen?.layers ?? layers, turnID: turnID)
@@ -220,7 +221,7 @@ extension CachedGeneration {
   {
     let vision = model is any VLMModel
     let hybrid =
-      (isQwenHybridVLM(model) || model is Qwen4MoE)
+      (isQwenHybridVLM(model) || model.usesQwen4VisionTurns)
       && draftModelRef == nil && !config.mtp && !config.turboKV
       && hybridCacheBoundary(promptTokens: promptTokens, imStartId: turnID, cache: layers) != nil
     let safe = hybrid || (model is MLXVLM.Gemma4 && !config.mtp)
@@ -241,11 +242,13 @@ extension CachedGeneration {
         isVLM: vision,
         vlmTextCacheSafe: safe
       )
-    return ReusePolicy(
-      affine: affine,
-      state: hybrid && !(model is Qwen4MoE) ? textOnlyContinuationState() : nil,
-      skip: skip
-    )
+    var state: LMOutput.State?
+    if hybrid, !(model is Qwen4MoE) {
+      state =
+        model.streamedVisionDecoder == nil
+        ? textOnlyContinuationState() : Qwen4MoEVisionModel.textContinuationState
+    }
+    return ReusePolicy(affine: affine, state: state, skip: skip)
   }
 
   func hybridBoundary(layers: [KVCache], turnID: Int?, indexed: Bool) -> Int? {

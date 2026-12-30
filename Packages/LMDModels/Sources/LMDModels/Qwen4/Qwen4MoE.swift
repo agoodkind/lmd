@@ -184,14 +184,18 @@ extension Qwen4VLProcessor: Qwen4VisionProcessor {
 
 // MARK: - Qwen4MoEVisionModel
 
-/// The library reads native weights. This model reads GGUF weights.
-public final class Qwen4MoEVisionModel: Module, VLMModel, PreparedInputSplitting {
+/// Qwen4 shares its image encoder across GGUF and streamed safetensors loads.
+public final class Qwen4MoEVisionModel: Module, VLMProcessorConfiguring, PreparedInputSplitting,
+  CheckedExpertModel
+{
   private let config: Qwen4VisionConfiguration
-  @ModuleInfo(key: "language_model") private var language: Qwen4MoEModel
+  @ModuleInfo(key: "language_model") public private(set) var language: Qwen4MoEModel
   @ModuleInfo(key: "vision_tower") private var vision: Qwen3VLVision.VisionModel
   private let rotary: Qwen3VLLanguage.RotaryEmbedding
 
-  static func makeModel(_ data: Data) throws -> Qwen4MoEVisionModel {
+  static func makeModel(_ data: Data, streamingFrom directory: URL? = nil) throws
+    -> Qwen4MoEVisionModel
+  {
     let parsed = try JSONDecoder.json5().decode(Qwen4VisionConfiguration.self, from: data)
     let params = parsed.text.rope
     let dim = Int(Double(parsed.text.headDim) * params.partialRotaryFactor)
@@ -202,7 +206,8 @@ public final class Qwen4MoEVisionModel: Module, VLMModel, PreparedInputSplitting
     else {
       throw VLMError.processing("Qwen4 vision and text dimensions do not match.")
     }
-    return try Qwen4MoEVisionModel(parsed, language: Qwen4MoEModel.create(data), rotaryDim: dim)
+    let decoder = try Qwen4MoEModel.create(data, streamingFrom: directory)
+    return Qwen4MoEVisionModel(parsed, language: decoder, rotaryDim: dim)
   }
 
   private init(_ config: Qwen4VisionConfiguration, language: Qwen4MoEModel, rotaryDim: Int) {
@@ -216,9 +221,96 @@ public final class Qwen4MoEVisionModel: Module, VLMModel, PreparedInputSplitting
   }
 
   public var loraLayers: [Module] { language.loraLayers }
+  public var expertStreaming: Qwen4ExpertStreaming? { language.expertStreaming }
+  public var toolCallFormat: ToolCallFormat? { .xmlFunction }
+  public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
+
+  public static var textContinuationState: LMOutput.State {
+    var state = LMOutput.State()
+    state[ropeDelta] = MLXArray([0])
+    return state
+  }
+
+  public func configuredProcessor(
+    _ processor: any UserInputProcessor, in directory: URL, tokenizerDirectory _: URL
+  ) throws -> any UserInputProcessor {
+    guard let input = processor as? any Qwen4VisionProcessor else {
+      throw VLMError.processing("Select the Qwen4 vision processor.")
+    }
+    try input.validate(in: directory)
+    return input
+  }
 
   public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
     try language.newCache(parameters: parameters)
+  }
+}
+
+// MARK: - Streamed safetensors
+
+extension Qwen4MoEVisionModel {
+  public static func loadStreaming(
+    configuration: ResolvedModelConfiguration, using tokenizerLoader: any TokenizerLoader
+  ) async throws -> ModelContext {
+    guard configuration.weightFileSelection == .automatic else {
+      throw ModelFactoryError.invalidConfiguration(
+        "Use automatic weight selection for streamed experts.")
+    }
+    let directory = configuration.modelDirectory
+    let factory = VLMModelFactory(
+      typeRegistry: ModelTypeRegistry(creators: [
+        "qwen4_moe": { data in
+          let config = try JSONDecoder.json5().decode(Qwen4MoEConfiguration.self, from: data)
+          try config.validateModelConfiguration()
+          return try makeModel(data, streamingFrom: directory)
+        }
+      ]),
+      processorRegistry: VLMModelFactory.shared.processorRegistry,
+      modelRegistry: VLMModelFactory.shared.modelRegistry)
+    return try await factory._load(configuration: configuration, tokenizerLoader: tokenizerLoader)
+  }
+
+  public var excludedCheckpointNamespaces: [String] {
+    ["mtp", "model.mtp", "language_model.mtp"] + (expertStreaming?.namespaces ?? [])
+  }
+
+  public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+    let visionPrefixes = ["model.visual.", "model.vision_tower.", "vision_tower.", "visual."]
+    var result = try checkpoint.mapNames { key in
+      if let prefix = visionPrefixes.first(where: { key.hasPrefix($0) }) {
+        return "vision_tower." + key.dropFirst(prefix.count)
+      }
+      if key.hasPrefix("model.language_model.") {
+        return "language_model.model." + key.dropFirst("model.language_model.".count)
+      }
+      return key.hasPrefix("language_model.") ? key : "language_model." + key
+    }
+    let images = result.weights.filter { $0.key.hasPrefix("vision_tower.") }
+    result.weights = try prepareImages(images)
+    let text = try language.sanitize(weights: checkpoint.weights)
+    for (name, value) in text {
+      result.weights["language_model." + name] = value
+    }
+    return result
+  }
+
+  private func prepareImages(_ images: [String: MLXArray]) throws -> [String: MLXArray] {
+    var imageWeights = images
+    let key = "vision_tower.patch_embed.proj.weight"
+    let tower = config.vision
+    let width = tower.patchSize
+    let shape = [tower.hiddenSize, tower.inChannels, tower.temporalPatchSize, width, width]
+    let native = [tower.hiddenSize, tower.temporalPatchSize, width, width, tower.inChannels]
+    guard let patch = imageWeights[key] else {
+      throw VLMError.processing("The Qwen4 checkpoint lacks the image patch projection.")
+    }
+    // Converted checkpoints can flatten channels, time, height and width into one axis.
+    if patch.shape == [tower.hiddenSize, shape.dropFirst().reduce(1, *)] {
+      imageWeights[key] = patch.reshaped(shape)
+    } else if patch.shape != shape, patch.shape != native {
+      throw VLMError.processing("Check the Qwen4 image patch projection dimensions.")
+    }
+    return Qwen3VLVision.VisionModel.sanitize(weights: imageWeights, config: tower)
   }
 }
 
@@ -338,10 +430,12 @@ extension Qwen4MoEVisionModel {
     if let active {
       processed = try prefill.forEachChunk(total: total) { range in
         _ = chunk(range)
+        try expertStreaming?.throwIfFailed()
         asyncEval(active)
       }
     }
     let logits = chunk(processed..<total)
+    try expertStreaming?.throwIfFailed()
     prefill.progress?(total, total)
     let next = QwenVL.continuationResumeState(
       ropeDeltas: deltas, cacheOffset: offset, key: ropeDelta)

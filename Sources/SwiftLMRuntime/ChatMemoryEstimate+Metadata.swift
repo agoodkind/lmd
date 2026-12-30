@@ -326,7 +326,9 @@ extension ChatMemoryEstimate.Model {
     guard let options else { return }
     let recurrent = options.recurrentSnapshot == .int8 || options.stateFormat == .bf16
     guard recurrent || options.kvFormat != nil || options.kvBits != nil else { return }
-    let textOnly = options.languageOnly || options.streamExperts || options.speculation == .dflash2
+    let textOnly =
+      options.languageOnly || (options.streamExperts && !options.usesVisionExperts)
+      || options.speculation == .dflash2
     if envelope.visionConfig != nil, !textOnly,
       options.kvFormat != nil || (recurrent && (options.promptCacheDiskMB ?? 0) > 0)
     {
