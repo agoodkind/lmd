@@ -27,7 +27,7 @@ jobs:
       timeout-minutes: 90
       brew-packages: ccache cmake
       setup-target: preflight
-      make-args: "CONFIG=Release RELEASE_TAG=dry-run"
+      make-args: "RELEASE_TAG=dry-run"
       extra-cache-paths: |
         Products/Archives
         Products/Patched

@@ -26,8 +26,8 @@ jobs:
     with:
       brew-packages: ccache cmake
       setup-target: preflight
-      # Use the same tag for Verify and the signed dry run to test the cached CLI.
-      make-args: "CONFIG=Release RELEASE_TAG=dry-run"
+      # Verify builds and tests in Debug (one build pass); release-dry-run builds Release separately.
+      make-args: "RELEASE_TAG=dry-run"
       # Import the Developer ID certificate once so lmd-dev ci-release signs
       # the CLI binaries and MLX bundle during the release dry run.
       import-signing-cert: true
