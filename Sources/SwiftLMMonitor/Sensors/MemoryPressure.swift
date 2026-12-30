@@ -33,13 +33,4 @@ public enum MemoryPressure {
     }
     return Int(level)
   }
-
-  public static func parseFreePercent(_ text: String) -> Int {
-    for line in text.split(separator: "\n")
-    where line.contains("System-wide memory free percentage") {
-      let digits = line.filter(\.isNumber)
-      return Int(digits) ?? 0
-    }
-    return 0
-  }
 }

@@ -141,13 +141,11 @@ Emitted by `SnapshotSink` as a side effect of recording trace events
 | `lmd_backend_phase_duration_seconds` | histogram | `model_id`, `model_kind`, `phase`, `source_id` | Interval between consecutive `request_*` events of the same request, attributed to the earlier event's phase. The series labeled `phase=X` therefore measures the time spent *after* `X` until the next phase event. Tracking for a request ends at `request_pre_return` or `request_post_generate`. Lifecycle (`spawn_*`, `shutdown_*`) events produce no durations. |
 | `lmd_backend_request_duration_seconds` | histogram | `model_id`, `model_kind`, `span`, `source_id` | Whole-request durations recorded when a `PhaseTracker` finishes. `span` is the span name, for example `embedding.request`. |
 
-### Chat and video
+### Video
 
 | Name | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `lmd_chat_time_to_first_token_seconds` | histogram | `model_id`, `model_kind`, `source_id` | Request start to first streamed token event (`Sources/lmd-model-host/ChatHost.swift`). |
-| `lmd_chat_inter_token_seconds` | histogram | `model_id`, `model_kind`, `source_id` | Gap between consecutive streamed token events. |
-| `lmd_tokens_total` | counter | `model_id`, `model_kind`, `source_id` | Tokens per completed request. For chat, the count of SSE token events the proxy observed (the child reports no structured usage). For video, `usage.totalTokens` from the backend (`Sources/LMDServeSupport/VideoChatRouting.swift`). |
+| `lmd_tokens_total` | counter | `model_id`, `model_kind`, `source_id` | The video backend counts tokens for each completed request. |
 
 Every series carries `source_id`, since the sink stamps it on each stored series (see Sources and merging). The `model_id` and `model_kind` labels apply to model-scoped series only.
 
@@ -189,12 +187,6 @@ the unified-log lines under category `BackendTrace`.
 `request_post_tokenize`, `request_pre_forward`, `request_post_forward`,
 `request_post_pool`, `request_post_eval`, `request_pre_return`.
 
-**Chat** lifecycle: `spawn_begin`, `spawn_process_started`, `spawn_health_ok`,
-`spawn_ready`, `shutdown_pre`, `shutdown_signaled`, `shutdown_terminated`.
-Per request: `request_pre_prompt`, `request_post_prompt`,
-`request_pre_generate`, `request_post_first_token`, `request_post_generate`,
-`request_pre_return`.
-
 **Video** lifecycle: `spawn_begin`, `spawn_container_loaded`, `spawn_ready`,
 `shutdown_pre`, `shutdown_runtime_nil`, `shutdown_post_clear_cache`. Per
 request: `request_pre_frames`, `request_post_frames`, `request_pre_generate`,
@@ -218,24 +210,7 @@ taken at one request's phase boundary can include memory held by another
 request's in-flight evaluation. Treat per-request attribution as approximate;
 treat `mlx_peak` as exact.
 
-Phase events also carry phase-specific attributes, and every event carries the
-emitting `backend_obj`, its `load_id`, and the log `level`. The rest group by
-where they appear:
-
-- **Broker request boundaries** attach `client_request_id`, `endpoint`,
-  `transport`, `model_path`, `request_bytes`, `response_bytes`, `status_code`,
-  `stream`, `bytes`, and `inflight`. The proxied chat hop also attaches
-  `upstream_path` and `upstream_port`.
-- **Embedding tokenize phases** attach `batch_size`, `max_seq_len`,
-  `total_tokens`, `padding_ratio`, `padded_slots`, `sub_batches`, and
-  `row_count`.
-- **Completed embedding spans** (`embedding.request`) attach `input_count`,
-  `outcome`, `dims`, `vector_count`, and `vectors`.
-- **Completed chat spans** (`chat.request`) attach `outcome`, `token_events`,
-  `status_code`, `response_bytes`, `content_type`, and `stream`.
-
-Set `LMD_TRACE_DISABLE_MLX_SNAPSHOT=1` to force the memory fields to zero in
-environments without Metal (see `Documentation/Reference/Configuration.md`).
+Each phase event includes the backend identifier, load identifier and log level.
 
 ## Prometheus exposition
 
@@ -263,40 +238,4 @@ and `lmd-model-host` install the OTLP export arm at bootstrap
   `lmd-model-host`) and `service.instance.id` = the `source_id`.
 - Log export is disabled; logging stays on `os.Logger` (see `AGENTS.md` §5).
 
-The OTel target is linked only in the SwiftPM build. The Tuist project omits
-it, and callers guard the import with `#if canImport(SwiftLMMetricsOTel)`, so
-the export arm is absent from metallib-only builds. A missing or invalid
-endpoint degrades to no export rather than failing startup.
-
-## Sensor samples
-
-Thermal, battery, and power time series are a separate plane from metrics and
-logs. The sampler writes one JSON object per line to `memory.jsonl` under
-the configured `data_dir` every `sample_interval` seconds (see
-`Documentation/Reference/Configuration.md`). Each sample
-(`Sources/SwiftLMMonitor/SensorSampler.swift`) carries:
-
-- **Identity and time**: `ts` (ISO 8601 UTC), `source` (`lmd-serve`).
-- **Thermal**: `cpu_temp_c`, `gpu_temp_c`.
-- **Power**: `cpu_power_w`, `gpu_power_w`, `ane_power_w`, `sys_power_w`,
-  `batt_watts_signed`.
-- **Battery**: `batt_pct`, `ac_state`, `power_source`.
-- **CPU and GPU load**: `cpu_pct`, `gpu_pct`, `load1`.
-- **Memory**: `ram_used_gb`, `pressure_free_pct`, `pages_free`, `pages_active`,
-  `pages_inactive`, `pages_wired`, `pages_compressed`, and the `vm_stat`
-  counters `pageouts`, `pageins`, `compressions`, `decompressions`.
-- **Swap**: `swap_used`, `swap_total`, `swap_files`.
-
-This artifact is not served over HTTP and is not part of the metrics snapshot.
-
-## Logging plane
-
-Unified-log events under subsystem `io.goodkind.lmd` are the logging plane, not
-metrics. Each source file logs under one PascalCase category (see `AGENTS.md`
-section 5), so a category names the emitting type: request routing under
-`Broker` and `ModelRouter`; host lifecycle under `ModelHost`, `HostListener`,
-`XPCModelServer`, `ChatHost`, and `EmbeddingHost`; sensor and power sampling
-under `SensorSampler` and `PowerMonitor`; and `OSSignposter` intervals under
-`Performance`. The `BackendTrace` category mirrors the trace events described
-here, with the same phase strings and memory fields. The enforced category list
-lives in `Tests/Fixtures/expected-categories.txt`.
+The SwiftPM build includes OpenTelemetry. The broker and model hosts log lifecycle events through the macOS unified log.

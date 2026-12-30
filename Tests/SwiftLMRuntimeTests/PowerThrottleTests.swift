@@ -141,11 +141,11 @@ final class RouterPowerThrottleTests: XCTestCase {
     expect(cleared) == false
   }
 
-  func testHardRefusesNewChatBeforeSpawning() async {
+  func testHardRefusesNewVideoBeforeSpawning() async {
     let router = makeRouter(embeddingMaxConcurrency: 4)
     await router.applyPowerThrottle(.hard)
     let model = ModelDescriptor(
-      id: "/tmp/chat", displayName: "chat", path: "/tmp/chat", sizeBytes: 0, kind: .chat)
+      id: "/tmp/video", displayName: "video", path: "/tmp/video", sizeBytes: 0, kind: .video)
     do {
       _ = try await router.routeAndBegin(model)
       fail("expected powerPaused")

@@ -44,25 +44,6 @@ public enum TracePhase {
     case requestPreReturn = "request_pre_return"
   }
 
-  // Subprocess-based chat backends and any future in-process chat path.
-  public enum Chat: String, Sendable {
-    // Lifecycle
-    case spawnBegin = "spawn_begin"
-    case spawnProcessStarted = "spawn_process_started"
-    case spawnHealthOk = "spawn_health_ok"
-    case spawnReady = "spawn_ready"
-    case shutdownPre = "shutdown_pre"
-    case shutdownSignaled = "shutdown_signaled"
-    case shutdownTerminated = "shutdown_terminated"
-    // Per-request
-    case requestPrePrompt = "request_pre_prompt"
-    case requestPostPrompt = "request_post_prompt"
-    case requestPreGenerate = "request_pre_generate"
-    case requestPostFirstToken = "request_post_first_token"
-    case requestPostGenerate = "request_post_generate"
-    case requestPreReturn = "request_pre_return"
-  }
-
   // VLM/video backends with frame ingestion plus generation.
   public enum Video: String, Sendable {
     // Lifecycle

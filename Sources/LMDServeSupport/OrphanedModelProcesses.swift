@@ -28,7 +28,7 @@ public enum OrphanedModelProcesses {
     for pid in pids where pid > launchdPID {
       guard let info = inspect(pid), info.parent == launchdPID else { continue }
       let name = (info.path as NSString).lastPathComponent
-      guard name == "SwiftLM" || name == "lmd-model-host" else { continue }
+      guard name == "lmd-model-host" else { continue }
       visit(pid, info.path)
     }
   }

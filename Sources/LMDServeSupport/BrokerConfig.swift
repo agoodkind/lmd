@@ -60,8 +60,6 @@ public struct BrokerConfig: Equatable, Sendable {
   public let bindHost: String
   public let port: Int
   public let reserveBytes: Int64
-  public let swiftlmBinary: String
-  public let chatMaxConcurrency: Int
   public let embeddingMaxConcurrency: Int
   /// A blank budget lets the broker choose a limit from the cache size.
   public let embedBatchTokenBudget: Int?
@@ -80,9 +78,6 @@ public struct BrokerConfig: Equatable, Sendable {
   public let disableXPC: Bool
   public private(set) var idleMinutes: Int
   public private(set) var embeddingIdleMinutes: Int
-  public let dataDir: String
-  public let sampleInterval: Double
-  public let usageEnabled: Bool
   public let admissionMaxWaiters: Int
   public let admissionWaitMillis: Int
   public let evictionSettleAttempts: Int
@@ -90,37 +85,17 @@ public struct BrokerConfig: Equatable, Sendable {
   public let preemptionCooldownMillis: Int
   public let idleSweepSeconds: Int
   public let hostShutdownSeconds: Int
-  public let macmonPort: Int
-  public let macmonBinary: String?
   public let prometheusMetrics: Bool
   public let powerSampleSeconds: Int
-  public private(set) var promptCacheEnabled: Bool
-  /// The broker chooses the limit when the setting is blank.
-  public private(set) var promptCacheMaxTokens: Int?
 
   public func canApplyLive(_ next: BrokerConfig) -> Bool {
     var candidate = next
     candidate.idleMinutes = idleMinutes
     candidate.embeddingIdleMinutes = embeddingIdleMinutes
-    candidate.promptCacheEnabled = promptCacheEnabled
-    candidate.promptCacheMaxTokens = promptCacheMaxTokens
     return candidate == self
   }
 
   private static let gigabyte: Int64 = 1_073_741_824
-  /// Conservative prompt-token ceiling used when the prompt cache is disabled
-  /// and no explicit limit is set, mirroring the prior inline behavior.
-  private static let disabledPromptCacheCeiling = 8_192
-
-  /// The prompt-token ceiling enforced before admitting a chat request. An
-  /// explicit `promptCacheMaxTokens` wins; otherwise a disabled cache imposes a
-  /// conservative ceiling and an enabled cache imposes none.
-  public var effectivePromptCacheMaxTokens: Int? {
-    if let promptCacheMaxTokens {
-      return promptCacheMaxTokens
-    }
-    return promptCacheEnabled ? nil : Self.disabledPromptCacheCeiling
-  }
 
   public init(source: BrokerConfigSource) throws {
     var problems: [BrokerConfigError.Problem] = []
@@ -206,8 +181,6 @@ public struct BrokerConfig: Equatable, Sendable {
     }
 
     let reserveGB = requireInt(.reserveGB, min: 0, max: Int(Int64.max / Self.gigabyte))
-    let swiftlmBinary = requireString(.swiftlmBinary)
-    let chatConcurrency = requireInt(.chatMaxConcurrency, min: 1)
     let embeddingConcurrency = requireInt(.embeddingMaxConcurrency, min: 1)
     let embedMaxRowsValue = requireInt(.embedBatchMaxRows, min: 1)
     let embedPriorityInputsValue = requireInt(.embedPriorityMaxInputs, min: 0)
@@ -233,11 +206,6 @@ public struct BrokerConfig: Equatable, Sendable {
     let disableXPC = requireBool(.disableXPC)
     let idleMinutes = requireInt(.idleMinutes, min: 0)
     let embeddingIdleMinutes = requireInt(.embeddingIdleMinutes, min: 0)
-    let dataDir = requireString(.dataDir)
-    let sampleInterval = requireDouble(.sampleInterval, min: 0.1)
-    if let sampleInterval, sampleInterval * Double(NSEC_PER_SEC) >= Double(UInt64.max) {
-      record(.sampleInterval, String(sampleInterval), "must fit in UInt64 nanoseconds")
-    }
     let admissionMaxWaitersValue = requireInt(.admissionMaxWaiters, min: 1, max: Int(Int32.max))
     let admissionWaitMillisValue = requireInt(.admissionWaitMillis, min: 1, max: Int(Int32.max))
     let evictionSettleAttemptsValue = requireInt(
@@ -247,11 +215,8 @@ public struct BrokerConfig: Equatable, Sendable {
       .preemptionCooldownMillis, min: 0, max: Int(Int32.max))
     let idleSweepSecondsValue = requireInt(.idleSweepSeconds, min: 1, max: Int(Int32.max))
     let hostShutdownSecondsValue = requireInt(.hostShutdownSeconds, min: 1, max: Int(Int32.max))
-    let macmonPortValue = requireInt(.macmonPort, min: 1, max: Int(UInt16.max))
     let powerSampleSecondsValue = requireInt(.powerSampleSeconds, min: 1, max: Int(Int32.max))
     let prometheusMetricsValue = requireBool(.prometheusMetrics)
-    let promptCacheEnabled = requireBool(.promptCacheEnabled)
-    let usageEnabledValue = requireBool(.usageEnabled)
 
     // An auto-capable key must be defined (present), but a blank value is the
     // explicit way to request "auto" (nil). An unparseable value records a
@@ -304,10 +269,6 @@ public struct BrokerConfig: Equatable, Sendable {
         String(embedSliceTokensValue),
         "must not exceed \(BrokerConfigKey.embedBatchTokenBudget.tomlKey) (\(budget))")
     }
-    let promptCacheMaxTokensValue = autoOrParsed(
-      .promptCacheMaxTokens,
-      reason: "must be a positive integer or blank for auto",
-      parse: positiveInt)
     let mlxCacheLimitGBValue = autoOrParsed(
       .mlxCacheLimitGB,
       reason: "must fit in a positive byte count or be blank for auto",
@@ -316,8 +277,6 @@ public struct BrokerConfig: Equatable, Sendable {
     guard problems.isEmpty,
       let portValue,
       let reserveGB,
-      let swiftlmBinary,
-      let chatConcurrency,
       let embeddingConcurrency,
       let embedMaxRowsValue,
       let embedPriorityInputsValue,
@@ -331,8 +290,6 @@ public struct BrokerConfig: Equatable, Sendable {
       let disableXPC,
       let idleMinutes,
       let embeddingIdleMinutes,
-      let dataDir,
-      let sampleInterval,
       let admissionMaxWaitersValue,
       let admissionWaitMillisValue,
       let evictionSettleAttemptsValue,
@@ -340,11 +297,8 @@ public struct BrokerConfig: Equatable, Sendable {
       let preemptionCooldownMillisValue,
       let idleSweepSecondsValue,
       let hostShutdownSecondsValue,
-      let macmonPortValue,
       let powerSampleSecondsValue,
-      let prometheusMetricsValue,
-      let promptCacheEnabled,
-      let usageEnabledValue
+      let prometheusMetricsValue
     else {
       throw BrokerConfigError(problems: problems)
     }
@@ -353,8 +307,6 @@ public struct BrokerConfig: Equatable, Sendable {
     self.bindHost = resolvedBindHost
     self.port = portValue
     self.reserveBytes = Int64(reserveGB) * Self.gigabyte
-    self.swiftlmBinary = swiftlmBinary
-    self.chatMaxConcurrency = chatConcurrency
     self.embeddingMaxConcurrency = embeddingConcurrency
     self.embedBatchTokenBudget = embedBatchTokenBudgetValue
     self.embedBatchMaxRows = embedMaxRowsValue
@@ -370,8 +322,6 @@ public struct BrokerConfig: Equatable, Sendable {
     self.disableXPC = disableXPC
     self.idleMinutes = idleMinutes
     self.embeddingIdleMinutes = embeddingIdleMinutes
-    self.dataDir = dataDir
-    self.sampleInterval = sampleInterval
     self.admissionMaxWaiters = admissionMaxWaitersValue
     self.admissionWaitMillis = admissionWaitMillisValue
     self.evictionSettleAttempts = evictionSettleAttemptsValue
@@ -379,27 +329,15 @@ public struct BrokerConfig: Equatable, Sendable {
     self.preemptionCooldownMillis = preemptionCooldownMillisValue
     self.idleSweepSeconds = idleSweepSecondsValue
     self.hostShutdownSeconds = hostShutdownSecondsValue
-    self.macmonPort = macmonPortValue
-    self.macmonBinary = source.raw(.macmonBinary).flatMap { $0.isEmpty ? nil : $0 }
     self.powerSampleSeconds = powerSampleSecondsValue
     self.prometheusMetrics = prometheusMetricsValue
-    self.promptCacheEnabled = promptCacheEnabled
-    self.usageEnabled = usageEnabledValue
-    self.promptCacheMaxTokens = promptCacheMaxTokensValue
   }
 }
 
 // MARK: - TOML loading
 
 public func loadBrokerConfig(from data: Data) throws -> BrokerConfig {
-  let home = FileManager.default.homeDirectoryForCurrentUser
-  let appData = home.appendingPathComponent("Library/Application Support/io.goodkind.lmd")
-  let bin =
-    Bundle.main.executableURL?.deletingLastPathComponent()
-    ?? appData.appendingPathComponent("bin")
   let defaults: [BrokerConfigKey: String] = [
-    .dataDir: appData.path,
-    .swiftlmBinary: bin.appendingPathComponent("swiftlm/SwiftLM").path,
     .embeddingMaxConcurrency: "1",
     .mlxCacheLimitGB: "",
   ]

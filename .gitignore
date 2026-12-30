@@ -1,13 +1,9 @@
 .build/
 Tools/.build-quantize/
-TUIQA/
 
 .swiftpm/
 xcuserdata/
 DerivedData/
-Packages/LMDGGUF/LMDGGUF.xcodeproj/
-Packages/LMDModels/LMDModels.xcodeproj/
-Packages/LMDWeights/LMDWeights.xcodeproj/
 Tuist/.build/
 
 .DS_Store

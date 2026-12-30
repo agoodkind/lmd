@@ -144,59 +144,6 @@ final class VideoChatRoutingTests: XCTestCase {
     )
   }
 
-  func testRouteDecisionPreservesTypedVideoMetadataForBackend() throws {
-    let videoFile = try writeFile(named: "clip.webm")
-    let json = chatRequest(videoURL: videoFile.absoluteString, fps: 1, maxFrames: 8)
-    let inspection = try inspectOpenAIVideoInputs(in: json)
-    let bodyData = try JSONSerialization.data(withJSONObject: json)
-    let model = ModelDescriptor(
-      id: "video-model",
-      displayName: "Video Model",
-      path: "/models/video-model",
-      sizeBytes: 42,
-      capabilities: .init(video: true, videoSamplingFPS: 2)
-    )
-
-    let decision = chatRoutingDecision(
-      path: "/v1/chat/completions",
-      bodyData: bodyData,
-      model: model,
-      wantsStream: false,
-      videoInspection: inspection
-    )
-
-    guard case .videoBackend(let request) = decision else {
-      fail("expected video backend route")
-      return
-    }
-    expect(request.model.id) == "video-model"
-    expect(request.endpoint) == .chatCompletions
-    expect(request.bodyData) == bodyData
-    expect(request.wantsStream) == false
-    expect(request.videos) == inspection.videos
-  }
-
-  func testRouteDecisionKeepsTextOnlyRequestsOnSwiftLMProxy() {
-    let model = ModelDescriptor(
-      id: "text-model",
-      displayName: "Text Model",
-      path: "/models/text-model",
-      sizeBytes: 42
-    )
-    let decision = chatRoutingDecision(
-      path: "/v1/chat/completions",
-      bodyData: Data(),
-      model: model,
-      wantsStream: true,
-      videoInspection: OpenAIVideoInspection(videos: [])
-    )
-
-    guard case .swiftLMProxy = decision else {
-      fail("expected SwiftLM proxy route")
-      return
-    }
-  }
-
   func testNotConfiguredVideoBackendReturnsTypedError() async throws {
     let videoFile = try writeFile(named: "clip.mkv")
     let inspection = try inspectOpenAIVideoInputs(
@@ -221,62 +168,6 @@ final class VideoChatRoutingTests: XCTestCase {
       fail("expected not configured error")
     } catch let error as VideoChatBackendError {
       expect(error) == .notConfigured
-    }
-  }
-
-  func testDispatchRulesCoverChatIngressCases() throws {
-    let videoFile = try writeFile(named: "dispatch.mp4")
-    let videoInspection = try inspectOpenAIVideoInputs(
-      in: chatRequest(videoURL: videoFile.absoluteString)
-    )
-    let textInspection = OpenAIVideoInspection(videos: [])
-    let cases: [(String, PreparedChatRequest, String)] = [
-      (
-        "text",
-        preparedRequest(model: model(id: "text"), inspection: textInspection),
-        "swiftLMProxy"
-      ),
-      (
-        "text stream",
-        preparedRequest(
-          model: model(id: "text-stream"), wantsStream: true, inspection: textInspection),
-        "swiftLMProxy"
-      ),
-      (
-        "video stream",
-        preparedRequest(
-          model: model(id: "video", capabilities: .init(video: true, videoSamplingFPS: 2)),
-          wantsStream: true,
-          inspection: videoInspection
-        ),
-        "videoBackend"
-      ),
-      (
-        "embedding",
-        preparedRequest(
-          model: model(id: "embedding", kind: .embedding), inspection: textInspection),
-        "failure: model is an embedding model; use POST /v1/embeddings"
-      ),
-      (
-        "missing video capability",
-        preparedRequest(model: model(id: "no-video"), inspection: videoInspection),
-        "failure: model does not support video input"
-      ),
-      (
-        "wrong endpoint",
-        preparedRequest(
-          endpoint: .completions,
-          model: model(
-            id: "video-completions", capabilities: .init(video: true, videoSamplingFPS: 2)),
-          inspection: videoInspection
-        ),
-        "failure: video input is supported only on POST /v1/chat/completions"
-      ),
-    ]
-
-    for testCase in cases {
-      let decision = dispatchChatRequest(testCase.1)
-      expect(self.dispatchLabel(decision)) == testCase.2
     }
   }
 
@@ -416,9 +307,8 @@ extension VideoChatRoutingTests {
     expect(request.stopSequences).to(beEmpty())
   }
 
-  func testVideoPreservesWAVAndRejectsStillImages() throws {
+  func testVideoRejectsAudioAndStillImages() throws {
     let videoFile = try writeFile(named: "clip.mov")
-    let wav = "UklGRjQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YRAAAAAAEADwACAA4ABAAMAAYACg"
     func request(_ part: String) throws -> MLXVLMVideoCompletionRequest {
       let body = """
         {"messages":[{"role":"user","content":[
@@ -427,10 +317,6 @@ extension VideoChatRoutingTests {
         """
       return try makeMLXVLMVideoCompletionRequest(from: Data(body.utf8))
     }
-    let audio = #"{"type":"input_audio","input_audio":{"format":"wav","data":"\#(wav)"}}"#
-    let message = try XCTUnwrap(request(audio).messages.first)
-    let data = try XCTUnwrap(Data(base64Encoded: wav))
-    expect(message.wavData) == [data]
     expect(try request(#"{"type":"input_audio"}"#)).to(
       throwError(VideoChatRequestBuildError.invalidAudio))
     expect(try request(#"{"type":"image_url"}"#)).to(
@@ -523,7 +409,7 @@ extension VideoChatRoutingTests {
 
   private func model(
     id: String,
-    kind: ModelKind = .chat,
+    kind: ModelKind = .video,
     capabilities: ModelCapabilities = .textOnly
   ) -> ModelDescriptor {
     ModelDescriptor(
@@ -534,33 +420,6 @@ extension VideoChatRoutingTests {
       kind: kind,
       capabilities: capabilities
     )
-  }
-
-  private func preparedRequest(
-    endpoint: OpenAIChatEndpoint = .chatCompletions,
-    model: ModelDescriptor,
-    wantsStream: Bool = false,
-    inspection: OpenAIVideoInspection
-  ) -> PreparedChatRequest {
-    PreparedChatRequest(
-      endpoint: endpoint,
-      bodyData: Data(),
-      json: [:],
-      model: model,
-      wantsStream: wantsStream,
-      mediaInspection: inspection
-    )
-  }
-
-  private func dispatchLabel(_ decision: ChatRoutingDecision) -> String {
-    switch decision {
-    case .swiftLMProxy:
-      return "swiftLMProxy"
-    case .videoBackend:
-      return "videoBackend"
-    case .failure(let failure):
-      return "failure: \(failure.description)"
-    }
   }
 
   private func stringFromNextBuffer(
@@ -668,9 +527,7 @@ extension VideoChatRoutingTests {
       fail("Preparing sampling options must not emit progress.")
     }
     let parameters = settings.parameters
-    let penalties = try XCTUnwrap(parameters.serverPenalties)
-    let processor = try XCTUnwrap(parameters.processor())
-    expect(ObjectIdentifier(type(of: processor))) == ObjectIdentifier(penalties)
+    expect(parameters.processor() != nil) == true
     expect(parameters.seed) == UInt64.max - 1
     expect(parameters.temperature) == 0.01
     expect(parameters.topP) == 0.875
@@ -680,7 +537,7 @@ extension VideoChatRoutingTests {
     expect(parameters.presencePenalty) == 1.25
     expect(parameters.repetitionPenalty) == 1.125
     expect(parameters.maxTokens) == 32
-    expect(parameters.suppressedTokenIDs) == Set([1, 3])
+    expect(settings.components.logitProcessorFactory != nil) == true
     expect(parameters.prefill.progress != nil) == true
     expect(sampled.stopSequences) == ["END"]
   }

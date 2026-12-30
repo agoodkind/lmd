@@ -11,7 +11,7 @@
 /// `none` is the unthrottled steady state. `mild` caps embedding concurrency and
 /// adds inter-request pacing as a lead-in slow-down. `hard` is the stop: it
 /// applies the strongest embedding caps, shrinks the MLX allocator cache, and
-/// makes `ModelRouter` refuse new chat and embedding requests with HTTP 503
+/// makes `ModelRouter` refuse new video and embedding requests with HTTP 503
 /// while in-flight requests drain. `PowerMonitor` computes the level from
 /// battery charge; `ModelRouter` and the embedding backends apply it.
 public enum PowerThrottleLevel: Int, Sendable, Equatable {

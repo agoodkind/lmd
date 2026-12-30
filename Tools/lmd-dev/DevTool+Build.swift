@@ -38,12 +38,6 @@ extension DevTool {
   /// about either build system.
   func build(configuration: String) throws {
     let isRelease = configuration.lowercased() == "release"
-    // Older builds staged precompiled NAX kernels. Remove them from cached build directories.
-    for name in ["nax", "swiftlm/nax"] {
-      try removeIfExists(
-        buildDirectory(configuration: configuration).appendingPathComponent(name))
-    }
-    try buildSwiftLM(configuration: configuration)
     try buildSwiftPackage(configuration: configuration)
     try buildMetallib(configuration: configuration)
     try stageBuildArtifacts(products: productBinaries, configuration: configuration)
@@ -125,7 +119,6 @@ extension DevTool {
       try copyReplacingItem(at: source, to: staging.appendingPathComponent(product))
       try writeLine("  staged \(product)")
     }
-    try stageCompatibilityLinks(in: staging)
     try stageRuntimeResources(for: configuration)
   }
 }
@@ -185,8 +178,7 @@ extension DevTool {
     ]
     try runSwiftPackageTests(
       configuration: configuration,
-      filter:
-        "IntegrationTests.(EmbeddingsRouteTests|XPCBrokerTests|HostSpawnTests|PDFChatTests|EngineRoutesTests)",
+      filter: "LMDServeTests.EmbeddingsRouteTests|IntegrationTests.XPCBrokerTests",
       extraEnvironment: environment)
   }
 
@@ -200,18 +192,6 @@ extension DevTool {
     }
   }
 
-  func snapshotUpdate() throws {
-    Output.debug("snapshotUpdate")
-    let configuration = "Debug"
-    try buildMetallib(configuration: configuration)
-    try runSwiftPackageTests(
-      configuration: configuration,
-      filter: "SwiftLMTUITests",
-      extraEnvironment: [
-        "LMD_BINARY_DIR": releaseBuildDirectory().path,
-        "SNAPSHOT_UPDATE": "1",
-      ])
-  }
 }
 
 // MARK: - Install
@@ -229,7 +209,6 @@ extension DevTool {
       "Tools/.build-quantize",
       "Products/Build",
       "Products/Patched",
-      "Products/.swiftlm-built-sha",
     ] {
       try removeIfExists(repoRoot.appendingPathComponent(path))
     }
@@ -247,13 +226,8 @@ extension DevTool {
       try copyReplacingItem(at: source, to: destination)
       try writeLine("  installed \(destination.path)")
     }
-    try stageCompatibilityLinks(in: binDirectory)
 
     try copyRuntimeResources(from: sourceDirectory, to: binDirectory)
-
-    // Bundle the SwiftLM chat binary and its metallib into a swiftlm/ subdirectory
-    // so its default.metallib does not collide with lmd's own beside the binaries.
-    try installSwiftLM(from: sourceDirectory, to: binDirectory)
 
     let agentDirectory = homeDirectory().appendingPathComponent("Library/LaunchAgents")
     try fileManager.createDirectory(at: agentDirectory, withIntermediateDirectories: true)
@@ -268,19 +242,6 @@ extension DevTool {
     try startServe()
   }
 
-  /// Install SwiftLM and its Metal library beside the broker.
-  func installSwiftLM(from sourceDirectory: URL, to binDirectory: URL) throws {
-    Output.debug("installSwiftLM")
-    let staged = sourceDirectory.appendingPathComponent("swiftlm")
-    guard fileManager.fileExists(atPath: staged.path) else {
-      throw ToolError.failure("SwiftLM was not staged at \(staged.path); run build first")
-    }
-    let destination = binDirectory.appendingPathComponent("swiftlm")
-    try copyReplacingItem(at: staged, to: destination)
-    let binary = destination.appendingPathComponent("SwiftLM")
-    try writeLine("  installed \(binary.path)")
-  }
-
   func uninstall() throws {
     Output.debug("uninstall")
     do {
@@ -292,7 +253,7 @@ extension DevTool {
 
     let binDirectory = prefixDirectory().appendingPathComponent("bin")
     try removeIfExists(binDirectory.appendingPathComponent("swiftlm"))
-    for binary in productBinaries + Array(compatibilityCommandLinks.keys) {
+    for binary in productBinaries {
       let path = binDirectory.appendingPathComponent(binary)
       if fileManager.fileExists(atPath: path.path) {
         try fileManager.removeItem(at: path)
@@ -313,10 +274,6 @@ extension DevTool {
   func runBuiltBinary(_ name: String) throws {
     try runPassthrough(releaseBuildDirectory().appendingPathComponent(name).path, [])
   }
-
-  func runBuiltCommand(_ arguments: [String]) throws {
-    try runPassthrough(releaseBuildDirectory().appendingPathComponent("lmd").path, arguments)
-  }
 }
 
 // MARK: - Runtime resources
@@ -325,9 +282,6 @@ extension DevTool {
   func stageRuntimeResources(for configuration: String) throws {
     Output.debug("stageRuntimeResources configuration=\(configuration)")
     let destination = buildDirectory(configuration: configuration)
-    try copyReplacingItem(
-      at: repoRoot.appendingPathComponent("deploy/pdf.sb"),
-      to: destination.appendingPathComponent("pdf.sb"))
     let resourceNames = ["mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle"]
     var copied = Set<String>()
     for searchRoot in runtimeResourceSearchRoots(configuration: configuration) {
@@ -362,9 +316,6 @@ extension DevTool {
 
   func copyRuntimeResources(from sourceDirectory: URL, to destinationDirectory: URL) throws {
     Output.debug("copyRuntimeResources source=\(sourceDirectory.path)")
-    try copyReplacingItem(
-      at: sourceDirectory.appendingPathComponent("pdf.sb"),
-      to: destinationDirectory.appendingPathComponent("pdf.sb"))
     for resourceName in ["mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle"] {
       let source = sourceDirectory.appendingPathComponent(resourceName)
       if fileManager.fileExists(atPath: source.path) {

@@ -10,7 +10,6 @@ import AVFoundation
 import AppLogger
 import CoreImage
 import Foundation
-import LMDModels
 import MLX
 import MLXHuggingFace
 import MLXLMCommon
@@ -274,7 +273,8 @@ extension GemmaVideoFrameTests {
     let configData =
       try configuration
       ?? Data(contentsOf: resolvedDirectory.appendingPathComponent("preprocessor_config.json"))
-    await LMDModelTypes.register()
+    await VLMProcessorTypeRegistry.shared.registerProcessorType(
+      "Gemma4Processor", creator: Gemma4VideoProcessor.init)
     let processor = try await VLMProcessorTypeRegistry.shared.createModel(
       configuration: configData, processorType: "Gemma4Processor", tokenizer: tokenizer)
     return (processor, tokenizer)

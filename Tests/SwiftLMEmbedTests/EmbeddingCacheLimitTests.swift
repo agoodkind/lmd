@@ -28,6 +28,5 @@ final class EmbeddingCacheLimitTests: XCTestCase {
   func testCacheLimitBytesContract() {
     let expected = 2 * 1_024 * 1_024 * 1_024
     expect(NVEmbeddingBackend.cacheLimitBytes) == expected
-    expect(MLXEmbeddingBackend.cacheLimitBytes) == expected
   }
 }

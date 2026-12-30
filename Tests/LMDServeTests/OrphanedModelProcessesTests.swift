@@ -19,7 +19,7 @@ final class OrphanedModelProcessesTests: XCTestCase {
       1: (1, "/bin/SwiftLM"),
       20: (1, "/Application Support/lmd/SwiftLM"),
       21: (1, "/bin/lmd-model-host"),
-      22: (10, "/bin/SwiftLM"),
+      22: (10, "/bin/lmd-model-host"),
       23: (1, "/bin/OtherSwiftLM"),
       24: (1, "/bin/lmd-model-host-test"),
     ]
@@ -29,7 +29,7 @@ final class OrphanedModelProcessesTests: XCTestCase {
       inspect: { processes[$0] },
       { pid, _ in visited.append(pid) }
     )
-    expect(visited) == [20, 21]
+    expect(visited) == [21]
   }
 
   func testLibprocFindsTheTestProcess() {

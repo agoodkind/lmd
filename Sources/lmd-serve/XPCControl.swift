@@ -132,33 +132,22 @@ private final class SessionHandler: @unchecked Sendable {
       return .ok
 
     case .loaded:
-      return runBlockingResponse { try await self.loaded() }
+      return runBlockingResponse { await self.loaded() }
 
     case .preload(let request):
-      return runBlockingResponse { try await self.preload(request: request) }
-
-    case let .promptCache(model, clear):
-      return runBlockingResponse { await self.state.cacheReply(model: model, clear: clear) }
+      return runBlockingResponse { await self.preload(request: request) }
 
     case .unload(let request):
       return runBlockingResponse { try await self.unload(request: request) }
 
     case .embed(let model, let inputs):
-      return runBlockingResponse { try await self.embed(model: model, inputs: inputs) }
+      return runBlockingResponse { await self.embed(model: model, inputs: inputs) }
 
     case .metrics:
       return runBlockingResponse { try await self.metrics() }
 
     case .pullStart(let slug):
-      return runBlockingResponse { await self.pullStart(slug: slug, selection: HubSelection()) }
-    case let .pullSelected(slug, selection):
-      return runBlockingResponse { await self.pullStart(slug: slug, selection: selection) }
-    case let .searchHub(query, format, draftsOnly, limit):
-      return runBlockingResponse {
-        let matches = try await self.state.downloadCoordinator.search(
-          query: query, format: format, draftsOnly: draftsOnly, limit: limit)
-        return .hubMatches(matches)
-      }
+      return runBlockingResponse { await self.pullStart(slug: slug) }
     case .events:
       startEvents()
       return .ok
@@ -174,11 +163,7 @@ private final class SessionHandler: @unchecked Sendable {
     }
   }
 
-}
-
-// MARK: - SessionHandler
-
-extension SessionHandler {
+  // MARK: - Reply-bearing handlers
 
   private func loaded() async -> BrokerResponse {
     let snap = await state.router.snapshot()
@@ -186,10 +171,7 @@ extension SessionHandler {
     let reserveBytes = await state.router.reserveBytes
     return .loaded(
       brokerLoadedSnapshot(
-        state: state,
-        snap: snap,
-        reading: reading,
-        reserveBytes: reserveBytes))
+        state: state, snap: snap, reading: reading, reserveBytes: reserveBytes))
   }
 
   private func preload(request: ModelLoadRequest) async -> BrokerResponse {
@@ -205,11 +187,11 @@ extension SessionHandler {
     }
   }
 
-  private func pullStart(slug: String, selection: HubSelection) async -> BrokerResponse {
+  private func pullStart(slug: String) async -> BrokerResponse {
     if let reason = await state.router.powerPauseReason() {
       return .error(brokerServicePausedError(reason: reason))
     }
-    startPull(slug: slug, selection: selection)
+    startPull(slug: slug)
     return .ok
   }
 
@@ -297,38 +279,35 @@ extension SessionHandler {
     )
 
     do {
-      let output = try await embedWithModelServer(
+      // The XPC/CLI path returns only vectors; the usage count is unused here.
+      let vectors = try await embedWithModelServer(
         server: server,
         inputs: inputs,
         requestID: requestID
-      ).output
+      ).vectors
       await state.router.embeddingRequestDone(modelID: descriptor.id)
-      let vectorCount = output.vectorCount
       BackendTrace.notice(
         phase: TracePhase.Broker.requestDoneAck.rawValue,
         context: routedContext,
         snapshot: .current(),
-        extras: ["transport": "xpc", "vectors": "\(vectorCount)"]
+        extras: ["transport": "xpc", "vectors": "\(vectors.count)"]
       )
       log.notice(
-        "embedding.request_completed request_id=\(requestIDString, privacy: .public) transport=xpc model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public) vectors=\(vectorCount, privacy: .public)"
+        "embedding.request_completed request_id=\(requestIDString, privacy: .public) transport=xpc model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public) vectors=\(vectors.count, privacy: .public)"
       )
       BackendTrace.notice(
         phase: TracePhase.Broker.requestCompleted.rawValue,
         context: routedContext,
         snapshot: .current(),
-        extras: ["transport": "xpc", "vectors": "\(vectorCount)"]
+        extras: ["transport": "xpc", "vectors": "\(vectors.count)"]
       )
       BackendTrace.notice(
         phase: TracePhase.Broker.requestResponseSent.rawValue,
         context: routedContext,
         snapshot: .current(),
-        extras: ["transport": "xpc", "vectors": "\(vectorCount)"]
+        extras: ["transport": "xpc", "vectors": "\(vectors.count)"]
       )
-      switch output {
-      case .vectors(let vectors): return .embeddings(vectors)
-      case .matrices(let matrices): return .embeddingMatrices(matrices)
-      }
+      return .embeddings(vectors)
     } catch {
       await state.router.embeddingRequestDone(modelID: descriptor.id)
       log.error(
@@ -359,18 +338,18 @@ extension SessionHandler {
 
   // MARK: - Streaming pull
 
-  private func startPull(slug: String, selection: HubSelection) {
+  private func startPull(slug: String) {
     let session = queue.sync { self.session }
     guard let session else {
       log.fault("xpc.pull_no_session slug=\(slug, privacy: .public)")
       return
     }
     state.settings.continueRequest { [self] in
-      await sendPullEvents(slug: slug, selection: selection, session: session)
+      await sendPullEvents(slug: slug, session: session)
     }
   }
 
-  private func sendPullEvents(slug: String, selection: HubSelection, session: XPCSession) async {
+  private func sendPullEvents(slug: String, session: XPCSession) async {
     let intervalState = signposter.beginInterval(
       "xpc.pull",
       id: signposter.makeSignpostID(),
@@ -380,8 +359,7 @@ extension SessionHandler {
     log.notice("xpc.pull_started slug=\(slug, privacy: .public)")
     var destination: String?
     do {
-      let stream = state.downloadCoordinator.start(
-        slug: slug, selection: selection, onCompletion: state.refreshCatalog)
+      let stream = state.downloadCoordinator.start(slug: slug)
       for try await event in stream {
         switch event {
         case .started(let eventSlug, let eventDestination):
@@ -406,7 +384,7 @@ extension SessionHandler {
       guard let destination else {
         let payload = BrokerError(
           kind: .pullFailed,
-          message: "Missing download destination."
+          message: "pull stream ended without destination"
         )
         try session.send(BrokerResponse.error(payload))
         return

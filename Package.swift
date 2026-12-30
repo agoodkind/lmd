@@ -32,7 +32,6 @@ let package = Package(
   platforms: [.macOS(.v26)],
   products: [
     .library(name: "AppLogger", targets: ["AppLogger"]),
-    .library(name: "LMDServing", targets: ["LMDServing"]),
     .library(name: "SwiftLMCore", targets: ["SwiftLMCore"]),
     .library(name: "SwiftLMMetrics", targets: ["SwiftLMMetrics"]),
     .library(name: "SwiftLMMetricsOTel", targets: ["SwiftLMMetricsOTel"]),
@@ -41,7 +40,6 @@ let package = Package(
     .library(name: "SwiftLMEmbed", targets: ["SwiftLMEmbed"]),
     .library(name: "SwiftLMRuntime", targets: ["SwiftLMRuntime"]),
     .library(name: "SwiftLMMonitor", targets: ["SwiftLMMonitor"]),
-    .library(name: "SwiftLMTUI", targets: ["SwiftLMTUI"]),
     .library(name: "SwiftLMControl", targets: ["SwiftLMControl"]),
     .library(name: "LMDServeSupport", targets: ["LMDServeSupport"]),
     .library(name: "SwiftLMHostProtocol", targets: ["SwiftLMHostProtocol"]),
@@ -50,7 +48,6 @@ let package = Package(
   dependencies: [
     .package(url: "https://github.com/dduan/TOMLDecoder.git", exact: "0.4.5"),
     .package(url: "https://github.com/apple/swift-argument-parser", from: "1.7.0"),
-    .package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", exact: "1.0.0-rc.1"),
     .package(url: "https://github.com/hummingbird-project/hummingbird", from: "2.22.0"),
     .package(url: "https://github.com/apple/swift-async-algorithms.git", from: "1.1.5"),
     .package(url: "https://github.com/apple/swift-nio-transport-services.git", from: "1.23.0"),
@@ -59,97 +56,13 @@ let package = Package(
     .package(url: "https://github.com/apple/swift-distributed-tracing.git", from: "1.1.0"),
     .package(url: "https://github.com/swift-otel/swift-otel.git", from: "1.0.0"),
     .package(url: "https://github.com/swift-server/swift-service-lifecycle.git", from: "2.6.0"),
-    .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.2.0"),
     .package(url: "https://github.com/Quick/Nimble.git", from: "14.0.0"),
-    .package(path: "Products/Patched/SwiftLM/mlx-swift-lm"),
-    .package(path: "Products/Patched/SwiftLM/mlx-swift"),
-    .package(path: "Packages/LMDGGUF"),
-    .package(path: "Packages/LMDModels"),
+    .package(path: "Products/Patched/mlx-swift-lm"),
+    .package(path: "Products/Patched/mlx-swift"),
     .package(url: "https://github.com/huggingface/swift-huggingface.git", from: "1.0.2"),
-    .package(
-      url: "https://github.com/mattt/EventSource.git",
-      exact: "1.6.1",
-      traits: ["AsyncHTTPClient"]),
     .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.2"),
-    .package(url: "https://github.com/agoodkind/macos-smc-fan.git", branch: "main"),
   ],
   targets: [
-    // Compile the prepared server with LMD's sources for package checks.
-    // The release build stages SwiftLM from its own package.
-    .target(
-      name: "DFlash",
-      dependencies: [
-        "AppLogger",
-        .product(name: "MLX", package: "mlx-swift"),
-        .product(name: "MLXNN", package: "mlx-swift"),
-        .product(name: "MLXLLM", package: "mlx-swift-lm"),
-        .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
-        .product(name: "LMDModels", package: "LMDModels"),
-      ],
-      path: "Products/Patched/SwiftLM/Sources/DFlash",
-      exclude: ["DFlashKernelsOptimized.swift"],
-      swiftSettings: [.swiftLanguageMode(.v5)]
-    ),
-    .target(
-      name: "MLXInferenceCore",
-      dependencies: [
-        "AppLogger",
-        .product(name: "LMDModels", package: "LMDModels"),
-        .product(name: "MLX", package: "mlx-swift"),
-        .product(name: "MLXNN", package: "mlx-swift"),
-        .product(name: "MLXLLM", package: "mlx-swift-lm"),
-        .product(name: "MLXVLM", package: "mlx-swift-lm"),
-        .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
-        .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
-        .product(name: "Hub", package: "swift-transformers"),
-        .product(name: "Tokenizers", package: "swift-transformers"),
-      ],
-      path: "Products/Patched/SwiftLM/Sources/MLXInferenceCore",
-      exclude: ["InferenceEngine.swift"],
-      swiftSettings: [.swiftLanguageMode(.v5), .enableExperimentalFeature("StrictConcurrency")]
-    ),
-    .executableTarget(
-      name: "SwiftLM",
-      dependencies: [
-        "AppLogger",
-        "DFlash",
-        "LMDServing",
-        "MLXInferenceCore",
-        .product(name: "LMDModels", package: "LMDModels"),
-        .product(name: "ArgumentParser", package: "swift-argument-parser"),
-        .product(name: "Hummingbird", package: "hummingbird"),
-        .product(name: "MLX", package: "mlx-swift"),
-        .product(name: "MLXNN", package: "mlx-swift"),
-        .product(name: "MLXDecisions", package: "mlx-swift-lm"),
-        .product(name: "MLXGuidedGeneration", package: "mlx-swift-lm"),
-        .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
-        .product(name: "MLXLLM", package: "mlx-swift-lm"),
-        .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
-        .product(name: "MLXRerankers", package: "mlx-swift-lm"),
-        .product(name: "MLXVLM", package: "mlx-swift-lm"),
-        .product(name: "Transformers", package: "swift-transformers"),
-      ],
-      path: "Products/Patched/SwiftLM/Sources/SwiftLM",
-      swiftSettings: [.swiftLanguageMode(.v5)]
-    ),
-    .target(
-      name: "LMDServing",
-      dependencies: [
-        "AppLogger",
-        "DFlash",
-        .product(name: "LMDModels", package: "LMDModels"),
-        .product(name: "ArgumentParser", package: "swift-argument-parser"),
-        .product(name: "Hummingbird", package: "hummingbird"),
-        .product(name: "MLX", package: "mlx-swift"),
-        .product(name: "MLXNN", package: "mlx-swift"),
-        .product(name: "MLXDecisions", package: "mlx-swift-lm"),
-        .product(name: "MLXLLM", package: "mlx-swift-lm"),
-        .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
-        .product(name: "MLXVLM", package: "mlx-swift-lm"),
-      ],
-      path: "Products/Patched/SwiftLM/Sources/LMDServing",
-      swiftSettings: strictConcurrency
-    ),
     .target(
       name: "AppLogger",
       dependencies: [.product(name: "Logging", package: "swift-log")],
@@ -203,8 +116,8 @@ let package = Package(
       dependencies: [
         "AppLogger",
         "SwiftLMCore",
-        .product(name: "LMDModels", package: "LMDModels"),
-        .product(name: "MLXLLM", package: "mlx-swift-lm"),
+        .product(name: "MLX", package: "mlx-swift"),
+        .product(name: "MLXNN", package: "mlx-swift"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),
         .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
@@ -222,12 +135,8 @@ let package = Package(
         "SwiftLMHostProtocol",
         "SwiftLMTrace",
         "SwiftLMMetrics",
-        .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "MLXNN", package: "mlx-swift"),
-        .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
-        .product(name: "MLXLLM", package: "mlx-swift-lm"),
-        .product(name: "MLXVLM", package: "mlx-swift-lm"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
         .product(name: "Tokenizers", package: "swift-transformers"),
@@ -237,18 +146,10 @@ let package = Package(
     .target(
       name: "SwiftLMRuntime",
       dependencies: [
-        .product(name: "LMDGGUF", package: "LMDGGUF"),
         "AppLogger",
-        "BrokerConfigKeys",
         "SwiftLMCore",
         "SwiftLMTrace",
         "SwiftLMHostProtocol",
-        .product(name: "LMDModels", package: "LMDModels"),
-        .product(name: "MLXDecisions", package: "mlx-swift-lm"),
-        .product(name: "MLXLLM", package: "mlx-swift-lm"),
-        .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
-        .product(name: "MLXVLM", package: "mlx-swift-lm"),
-        .product(name: "SMCFanXPCClient", package: "macos-smc-fan"),
       ],
       swiftSettings: strictConcurrency
     ),
@@ -258,34 +159,9 @@ let package = Package(
       swiftSettings: strictConcurrency
     ),
     .target(
-      name: "SwiftLMTUI",
-      dependencies: ["AppLogger"],
-      swiftSettings: strictConcurrency
-    ),
-    .target(
       name: "SwiftLMControl",
       dependencies: ["AppLogger", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMRuntime"],
       swiftSettings: strictConcurrency
-    ),
-    .target(
-      name: "LMDTUIHost",
-      dependencies: ["AppLogger", "SwiftLMCore", "SwiftLMRuntime", "SwiftLMTUI", "SwiftLMControl"],
-      path: "Sources/lmd-tui",
-      swiftSettings: [.swiftLanguageMode(.v5)]
-    ),
-    .target(
-      name: "LMDBenchTool",
-      dependencies: [
-        "AppLogger", "BrokerConfigKeys", "SwiftLMBackend", "SwiftLMRuntime", "SwiftLMMonitor",
-      ],
-      path: "Sources/lmd-bench",
-      swiftSettings: [.swiftLanguageMode(.v5)]
-    ),
-    .target(
-      name: "LMDQATool",
-      dependencies: [.product(name: "SwiftTerm", package: "SwiftTerm")],
-      path: "Sources/lmd-qa",
-      swiftSettings: [.swiftLanguageMode(.v5)]
     ),
     .target(
       name: "LMDServeSupport",
@@ -311,17 +187,9 @@ let package = Package(
       dependencies: [
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
         "AppLogger",
-        "LMDServeSupport",
         "SwiftLMCore",
-        "SwiftLMBackend",
         "SwiftLMRuntime",
         "SwiftLMControl",
-        "SwiftLMMonitor",
-        .product(name: "MLX", package: "mlx-swift"),
-        .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
-        "LMDTUIHost",
-        "LMDBenchTool",
-        "LMDQATool",
       ]
     ),
     .executableTarget(
@@ -357,12 +225,15 @@ let package = Package(
         .product(name: "Hummingbird", package: "hummingbird"),
         .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
         .product(name: "AsyncAlgorithms", package: "swift-async-algorithms"),
-        .product(name: "MLXLLM", package: "mlx-swift-lm"),
-        .product(name: "MCP", package: "swift-sdk"),
         .product(name: "NIOTransportServices", package: "swift-nio-transport-services"),
         .product(name: "HuggingFace", package: "swift-huggingface"),
       ],
       path: "Sources/lmd-serve"
+    ),
+    .testTarget(
+      name: "MLXTests",
+      dependencies: [.product(name: "MLX", package: "mlx-swift")],
+      path: "Products/Patched/mlx-swift/Tests/MLXTests/LMD"
     ),
     .testTarget(
       name: "AppLoggerTests",
@@ -373,11 +244,9 @@ let package = Package(
     nimbleTests(
       "SwiftLMBackendTests",
       dependencies: [
-        "AppLogger", "DFlash", "LMDServing", "MLXInferenceCore", "SwiftLM", "SwiftLMBackend",
+        "AppLogger", "SwiftLMBackend",
         "SwiftLMCore",
         .product(name: "Hummingbird", package: "hummingbird"),
-        .product(name: "MLXLLM", package: "mlx-swift-lm"),
-        .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "MLXNN", package: "mlx-swift"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
@@ -390,8 +259,6 @@ let package = Package(
       "SwiftLMEmbedTests",
       dependencies: [
         "SwiftLMEmbed", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMTrace",
-        .product(name: "LMDModels", package: "LMDModels"),
-        .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
         .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
         .product(name: "Tokenizers", package: "swift-transformers"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
@@ -399,7 +266,6 @@ let package = Package(
         .product(name: "MLX", package: "mlx-swift"),
       ]),
     nimbleTests("SwiftLMMonitorTests", dependencies: ["SwiftLMMonitor"]),
-    nimbleTests("LMDBenchToolTests", dependencies: ["LMDBenchTool"]),
     nimbleTests(
       "SwiftLMMetricsTests",
       dependencies: [
@@ -409,34 +275,28 @@ let package = Package(
     nimbleTests(
       "SwiftLMRuntimeTests",
       dependencies: [
-        .product(name: "LMDGGUF", package: "LMDGGUF"),
-        .product(name: "MLXLLM", package: "mlx-swift-lm"),
-        .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),
         "SwiftLMRuntime", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMTrace",
       ]),
     nimbleTests(
       "SwiftLMControlTests", dependencies: ["SwiftLMControl", "SwiftLMCore", "SwiftLMRuntime"]),
-    nimbleTests("SwiftLMTUITests", dependencies: ["SwiftLMTUI"], exclude: ["Snapshots"]),
     nimbleTests(
       "LMDServeTests",
       dependencies: [
-        "lmd-serve", "LMDServeSupport", "SwiftLMCore", "SwiftLMRuntime", "SwiftLMHostProtocol",
+        "lmd-serve", "LMDServeSupport", "SwiftLMMetrics", "SwiftLMCore", "SwiftLMRuntime",
+        "SwiftLMHostProtocol",
         "BrokerConfigKeys",
         .product(name: "Hummingbird", package: "hummingbird"),
         .product(name: "HummingbirdTesting", package: "hummingbird"),
-      ],
-      resources: [.copy("Fixtures/mcp_conversation_peer.rb")]),
+      ]),
     nimbleTests("SwiftLMHostProtocolTests", dependencies: ["SwiftLMHostProtocol"]),
     nimbleTests(
       "LMDModelHostTests",
       dependencies: [
         "lmd-model-host", "LMDServeSupport", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMRuntime",
         .product(name: "MLX", package: "mlx-swift"),
-        .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
       ]),
-    nimbleTests("LMDTests", dependencies: ["lmd"]),
     nimbleTests(
       "IntegrationTests",
       dependencies: [

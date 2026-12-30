@@ -39,7 +39,7 @@ final class NVEmbeddingBackendTests: XCTestCase {
     expect(metadata.paddingSide) == .left
   }
 
-  func testExistingMLXEmbedderMetadataSelectsMLXBackend() throws {
+  func testRejectsXLMRoberta() throws {
     let modelDirectory = try writeModel(
       config: TestModelConfig(
         architectures: ["XLMRobertaModel"],
@@ -48,9 +48,10 @@ final class NVEmbeddingBackendTests: XCTestCase {
     )
     let descriptor = descriptor(path: modelDirectory)
 
-    let family = try EmbeddingBackendSelector.select(descriptor: descriptor)
-
-    expect(family) == .mlx
+    expect(try EmbeddingBackendSelector.select(descriptor: descriptor)).to(
+      throwError(
+        EmbeddingBackendSelectionError.unsupportedEmbeddingBackend(
+          modelID: descriptor.id, modelType: "xlm-roberta", architectures: ["XLMRobertaModel"])))
   }
 
   func testUnsupportedEmbeddingMetadataFailsClearly() throws {
@@ -108,120 +109,112 @@ final class NVEmbeddingBackendTests: XCTestCase {
   }
 
   func testMeanPoolingExcludesPaddingAndNormalizes() throws {
-    try withMLXMetallib {
-      let hiddenStates = MLXArray([
-        3.0 as Float, 4.0,
-        9.0, 12.0,
-        100.0, 100.0,
-        5.0, 0.0,
-        100.0, 100.0,
-        100.0, 100.0,
-      ]).reshaped(2, 3, 2)
-      let attentionMask = MLXArray([
-        1 as Int32, 1, 0,
-        1, 0, 0,
-      ]).reshaped(2, 3)
-      let metadata = metadata(dimension: 2)
+    let hiddenStates = MLXArray([
+      3.0 as Float, 4.0,
+      9.0, 12.0,
+      100.0, 100.0,
+      5.0, 0.0,
+      100.0, 100.0,
+      100.0, 100.0,
+    ]).reshaped(2, 3, 2)
+    let attentionMask = MLXArray([
+      1 as Int32, 1, 0,
+      1, 0, 0,
+    ]).reshaped(2, 3)
+    let metadata = metadata(dimension: 2)
 
-      let pooled = NVEmbeddingBackend.poolHiddenStates(
-        hiddenStates: hiddenStates,
-        attentionMask: attentionMask,
-        metadata: metadata
-      )
-      pooled.eval()
+    let pooled = NVEmbeddingBackend.poolHiddenStates(
+      hiddenStates: hiddenStates,
+      attentionMask: attentionMask,
+      metadata: metadata
+    )
+    pooled.eval()
 
-      expect(pooled.shape) == [2, 2]
-      assertVector(pooled[0].asArray(Float.self), approximately: [0.6, 0.8])
-      assertVector(pooled[1].asArray(Float.self), approximately: [1.0, 0.0])
-    }
+    expect(pooled.shape) == [2, 2]
+    assertVector(pooled[0].asArray(Float.self), approximately: [0.6, 0.8])
+    assertVector(pooled[1].asArray(Float.self), approximately: [1.0, 0.0])
   }
 
   func testPoolingPromotesBF16HiddenStatesToFloat32() throws {
-    try withMLXMetallib {
-      let hiddenStates = MLXArray([
-        3.0 as Float, 4.0, 9.0, 12.0, 100.0, 100.0,
-      ]).reshaped(1, 3, 2).asType(.bfloat16)
-      let attentionMask = MLXArray([1 as Int32, 1, 0]).reshaped(1, 3)
-      let pooled = NVEmbeddingBackend.poolHiddenStates(
-        hiddenStates: hiddenStates,
-        attentionMask: attentionMask,
-        metadata: metadata(dimension: 2)
-      )
-      pooled.eval()
+    let hiddenStates = MLXArray([
+      3.0 as Float, 4.0, 9.0, 12.0, 100.0, 100.0,
+    ]).reshaped(1, 3, 2).asType(.bfloat16)
+    let attentionMask = MLXArray([1 as Int32, 1, 0]).reshaped(1, 3)
+    let pooled = NVEmbeddingBackend.poolHiddenStates(
+      hiddenStates: hiddenStates,
+      attentionMask: attentionMask,
+      metadata: metadata(dimension: 2)
+    )
+    pooled.eval()
 
-      expect(pooled.dtype) == .float32
-      assertVector(pooled[0].asArray(Float.self), approximately: [0.6, 0.8])
-    }
+    expect(pooled.dtype) == .float32
+    assertVector(pooled[0].asArray(Float.self), approximately: [0.6, 0.8])
   }
 
   func testTinyMistralAdapterReturnsNormalizedBatchVectors() throws {
-    try withMLXMetallib {
-      let configuration = NVMistralBiDirectionalConfiguration(
-        hiddenSize: 8,
-        hiddenLayers: 1,
-        intermediateSize: 16,
-        attentionHeads: 2,
-        keyValueHeads: 1,
-        vocabularySize: 32
-      )
-      let model = NVMistralBiDirectionalModel(configuration)
-      let inputIDs = MLXArray([
-        1, 3, 4,
-        1, 5, 2,
-      ]).reshaped(2, 3)
-      let attentionMask = MLXArray([
-        1 as Int32, 1, 1,
-        1, 1, 0,
-      ]).reshaped(2, 3)
-      let hiddenStates = model(inputIDs, attentionMask: attentionMask)
-      let pooled = NVEmbeddingBackend.poolHiddenStates(
-        hiddenStates: hiddenStates,
-        attentionMask: attentionMask,
-        metadata: metadata(dimension: 8)
-      )
-      pooled.eval()
+    let configuration = NVMistralBiDirectionalConfiguration(
+      hiddenSize: 8,
+      hiddenLayers: 1,
+      intermediateSize: 16,
+      attentionHeads: 2,
+      keyValueHeads: 1,
+      vocabularySize: 32
+    )
+    let model = NVMistralBiDirectionalModel(configuration)
+    let inputIDs = MLXArray([
+      1, 3, 4,
+      1, 5, 2,
+    ]).reshaped(2, 3)
+    let attentionMask = MLXArray([
+      1 as Int32, 1, 1,
+      1, 1, 0,
+    ]).reshaped(2, 3)
+    let hiddenStates = model(inputIDs, attentionMask: attentionMask)
+    let pooled = NVEmbeddingBackend.poolHiddenStates(
+      hiddenStates: hiddenStates,
+      attentionMask: attentionMask,
+      metadata: metadata(dimension: 8)
+    )
+    pooled.eval()
 
-      expect(pooled.shape) == [2, 8]
-      expect(pooled[0].asArray(Float.self).count) == 8
-      expect(pooled[1].asArray(Float.self).count) == 8
-      expect(self.l2Norm(pooled[0].asArray(Float.self))) == (expected: 1.0, delta: 0.0001)
-      expect(self.l2Norm(pooled[1].asArray(Float.self))) == (expected: 1.0, delta: 0.0001)
-    }
+    expect(pooled.shape) == [2, 8]
+    expect(pooled[0].asArray(Float.self).count) == 8
+    expect(pooled[1].asArray(Float.self).count) == 8
+    expect(self.l2Norm(pooled[0].asArray(Float.self))) == (expected: 1.0, delta: 0.0001)
+    expect(self.l2Norm(pooled[1].asArray(Float.self))) == (expected: 1.0, delta: 0.0001)
   }
 
   func testPackedEmbedMatchesSingleBatchVectors() throws {
-    try withMLXMetallib {
-      let configuration = NVMistralBiDirectionalConfiguration(
-        hiddenSize: 8,
-        hiddenLayers: 1,
-        intermediateSize: 16,
-        attentionHeads: 2,
-        keyValueHeads: 1,
-        vocabularySize: 32
-      )
-      let model = NVMistralBiDirectionalModel(configuration)
-      let encoded: [[Int]] = [[1, 3, 4, 5, 6], [1, 5], [1, 7, 8]]
-      let meta = metadata(dimension: 8)
+    let configuration = NVMistralBiDirectionalConfiguration(
+      hiddenSize: 8,
+      hiddenLayers: 1,
+      intermediateSize: 16,
+      attentionHeads: 2,
+      keyValueHeads: 1,
+      vocabularySize: 32
+    )
+    let model = NVMistralBiDirectionalModel(configuration)
+    let encoded: [[Int]] = [[1, 3, 4, 5, 6], [1, 5], [1, 7, 8]]
+    let meta = metadata(dimension: 8)
 
-      let single = try NVEmbeddingBackend.forwardEncoded(
-        encoded: encoded,
-        model: model,
-        metadata: meta,
-        slotBudget: 1_000,
-        maxRows: 256
-      )
-      let packed = try NVEmbeddingBackend.forwardEncoded(
-        encoded: encoded,
-        model: model,
-        metadata: meta,
-        slotBudget: 6,
-        maxRows: 2
-      )
+    let single = try NVEmbeddingBackend.forwardEncoded(
+      encoded: encoded,
+      model: model,
+      metadata: meta,
+      slotBudget: 1_000,
+      maxRows: 256
+    )
+    let packed = try NVEmbeddingBackend.forwardEncoded(
+      encoded: encoded,
+      model: model,
+      metadata: meta,
+      slotBudget: 6,
+      maxRows: 2
+    )
 
-      expect(packed.count) == 3
-      for (singleRow, packedRow) in zip(single, packed) {
-        assertVector(packedRow, approximately: singleRow)
-      }
+    expect(packed.count) == 3
+    for (singleRow, packedRow) in zip(single, packed) {
+      assertVector(packedRow, approximately: singleRow)
     }
   }
 
@@ -311,38 +304,6 @@ final class NVEmbeddingBackendTests: XCTestCase {
     TestTokenizerConfig(padToken: padToken, paddingSide: paddingSide.rawValue)
   }
 
-  private func withMLXMetallib(_ body: () throws -> Void) throws {
-    let originalPath = FileManager.default.currentDirectoryPath
-    let metallibDirectory = try repoRoot()
-      .appendingPathComponent("Products", isDirectory: true)
-      .appendingPathComponent("Build", isDirectory: true)
-      .appendingPathComponent("Debug", isDirectory: true)
-    let metallibPath = metallibDirectory.appendingPathComponent("default.metallib").path
-    guard FileManager.default.fileExists(atPath: metallibPath) else {
-      throw XCTSkip("MLX default.metallib not found at \(metallibPath); run make build first")
-    }
-    guard FileManager.default.changeCurrentDirectoryPath(metallibDirectory.path) else {
-      throw XCTSkip("could not switch to MLX metallib directory \(metallibDirectory.path)")
-    }
-    defer {
-      FileManager.default.changeCurrentDirectoryPath(originalPath)
-    }
-    try body()
-  }
-
-  private func repoRoot() throws -> URL {
-    var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    while directory.path != "/" {
-      if FileManager.default.fileExists(
-        atPath: directory.appendingPathComponent("Package.swift").path
-      ) {
-        return directory
-      }
-      directory = directory.deletingLastPathComponent()
-    }
-    throw XCTSkip("could not locate Package.swift above \(#filePath)")
-  }
-
   private func assertVector(
     _ actual: [Float],
     approximately expected: [Float],
@@ -366,16 +327,6 @@ final class NVEmbeddingBackendTests: XCTestCase {
 // MARK: - NVEmbeddingBackendTests
 
 extension NVEmbeddingBackendTests {
-  func testModernBertEncodersSelectMLX() throws {
-    for architecture in ["ModernBertModel", "ModernBertForMaskedLM"] {
-      let path = try writeModel(
-        config: TestModelConfig(architectures: [architecture], modelType: "modernbert"))
-      addTeardownBlock { try FileManager.default.removeItem(atPath: path) }
-      let backend = try EmbeddingBackendFactory.makeBackend(descriptor: descriptor(path: path))
-      expect(backend is MLXEmbeddingBackend) == true
-    }
-  }
-
   func testSequenceClassifiersCannotLoadAsEmbeddingModels() throws {
     for (modelType, architecture) in [
       ("modernbert", "ModernBertForSequenceClassification"),

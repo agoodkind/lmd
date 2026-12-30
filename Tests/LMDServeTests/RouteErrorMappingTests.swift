@@ -34,11 +34,8 @@ private struct DecodedErrorEnvelope: Decodable {
 // MARK: - RouteErrorMappingTests
 
 final class RouteErrorMappingTests: XCTestCase {
-  func testChatPowerPauseMapsToServicePausedPayload() {
-    let payload = chatRouteErrorPayload(
-      .powerPaused(reason: "low_power_mode"),
-      modelDisplayName: "chat-model"
-    )
+  func testVideoPowerPauseMapsToServicePausedPayload() {
+    let payload = videoRouteErrorPayload(.powerPaused(reason: "low_power_mode"))
 
     expect(payload.statusCode) == 503
     expect(payload.type) == "service_paused"
@@ -62,11 +59,8 @@ final class RouteErrorMappingTests: XCTestCase {
       == "embedding model was unloaded while request was queued; retry shortly"
   }
 
-  func testChatRoutePayloadBuildsServicePausedEnvelope() throws {
-    let payload = chatRouteErrorPayload(
-      .powerPaused(reason: "low_power_mode"),
-      modelDisplayName: "chat-model"
-    )
+  func testVideoRoutePayloadBuildsServicePausedEnvelope() throws {
+    let payload = videoRouteErrorPayload(.powerPaused(reason: "low_power_mode"))
     let result = backendErrorResult(
       statusCode: payload.statusCode,
       message: payload.message,

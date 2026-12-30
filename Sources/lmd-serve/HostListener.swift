@@ -5,7 +5,7 @@
 //  The broker's second XPC listener, on io.goodkind.lmd.host. Model host
 //  children dial in here; the first frame is hello, whose token binds the
 //  session to the XPCModelServer the router spawned. Distinct from the control
-//  listener (io.goodkind.lmd.control), which serves the CLI and TUI.
+//  listener (io.goodkind.lmd.control), which serves the CLI.
 //
 
 import AppLogger

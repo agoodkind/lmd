@@ -18,41 +18,6 @@ import XCTest
 @testable import SwiftLMBackend
 
 final class MLXVLMVideoBackendTests: XCTestCase {
-  func testQwen4CompatibilityTokenizerRendersToolCallsAndPriorReasoning() async throws {
-    #if SWIFT_PACKAGE
-      let bundle = Bundle.module
-    #else
-      let bundle = Bundle(for: MLXVLMVideoBackendTests.self)
-    #endif
-    let fixture = try XCTUnwrap(bundle.url(forResource: "GemmaVideoTokenizer", withExtension: nil))
-    let manager = FileManager.default
-    let root = manager.temporaryDirectory.appending(component: UUID().uuidString)
-    try manager.createDirectory(at: root, withIntermediateDirectories: false)
-    addTeardownBlock { try FileManager.default.removeItem(at: root) }
-    let compatibility = root.appending(path: "tokenizer-compat", directoryHint: .isDirectory)
-    try manager.copyItem(at: fixture, to: compatibility)
-    try manager.copyItem(
-      at: fixture.appending(path: "Qwen4.jinja"),
-      to: compatibility.appending(path: "chat_template.jinja"))
-
-    let loader = VideoTokenizerLoader()
-    let tokenizer = try await loader.load(from: root)
-    let assistant: MLXLMCommon.Message = [
-      "role": "assistant", "content": "<think>\n2\n</think>\n3", "tool_calls": [["id": "1"]],
-    ]
-    let ids = try tokenizer.applyChatTemplate(
-      messages: [assistant], tools: nil, additionalContext: ["suffix": "4"])
-    expect(ids) == tokenizer.encode(text: "1234", addSpecialTokens: false)
-    expect(tokenizer.decode(tokenIds: ids, skipSpecialTokens: false)) == "1234"
-
-    for name in ["tokenizer.json", "tokenizer_config.json"] {
-      try manager.copyItem(at: fixture.appending(path: name), to: root.appending(path: name))
-    }
-    let ordinary = try await loader.load(from: root)
-    let prompt = try ordinary.applyChatTemplate(messages: [["role": "user", "content": "Describe"]])
-    expect(prompt) == ordinary.encode(text: "Describe", addSpecialTokens: false)
-  }
-
   func testOverlappingVideoRequestsShareOneLoadAndCanRetryAfterFailure() async throws {
     actor Attempts {
       var count = 0
@@ -87,7 +52,7 @@ final class MLXVLMVideoBackendTests: XCTestCase {
       displayName: "Local VLM",
       path: "/tmp/local-vlm",
       sizeBytes: 42,
-      kind: .chat
+      kind: .video
     )
 
     let videoDescriptor = try MLXVLMVideoModelDescriptor(descriptor: descriptor)
@@ -98,13 +63,6 @@ final class MLXVLMVideoBackendTests: XCTestCase {
     expect(videoDescriptor.directoryURL.path) == "/tmp/local-vlm"
     expect(videoDescriptor.sizeBytes) == 42
     expect(videoDescriptor.directoryURL.hasDirectoryPath) == true
-  }
-
-  func testGGUFVideoLoadsTheFileInsteadOfADirectory() throws {
-    let descriptor = try MLXVLMVideoModelDescriptor(
-      id: "qwen", displayName: "Qwen", path: "/tmp/qwen.GGUF")
-    expect(descriptor.directoryURL.hasDirectoryPath) == false
-    expect(descriptor.directoryURL.pathExtension) == "GGUF"
   }
 
   func testRequestPreservesVideoSamplingHintsButMarksBackendAsAuthoritative() throws {
@@ -210,22 +168,17 @@ extension MLXVLMVideoBackendTests {
     let request = MLXVLMVideoCompletionRequest(chatText: "clip", videoURLs: [], ignoreEOS: true)
     let fixed = VideoGenerationSettings(
       request: request, stopIDs: [1, 2], unknownID: 3, emit: unexpected)
-    expect(fixed.parameters.suppressedTokenIDs) == Set([1, 2, 3])
+    let logits = MLXArray([Float(0), 1, 2, 3]).reshaped(1, 4)
+    let filtered = fixed.components.logitProcessor(parameters: fixed.parameters)?.process(
+      logits: logits)
+    expect(filtered?.argMax().item(Int.self)) == 0
     expect(fixed.stopIDs).to(beEmpty())
     let ordinary = MLXVLMVideoCompletionRequest(chatText: "clip", videoURLs: [])
     let natural = VideoGenerationSettings(
       request: ordinary, stopIDs: [1, 2], unknownID: 3, emit: unexpected)
     expect(natural.parameters.prefill.progress == nil) == true
-    expect(natural.parameters.suppressedTokenIDs).to(beEmpty())
+    expect(natural.components.logitProcessorFactory == nil) == true
     expect(natural.stopIDs) == Set([1, 2, 3])
-  }
-
-  func testVideoCompletionUsesOnlyTheRemainingIndexedContext() throws {
-    expect(try VideoGenerationSettings.completionLimit(requested: 8, prompt: 67, context: 70)) == 3
-    expect(try VideoGenerationSettings.completionLimit(requested: 2, prompt: 67, context: 70)) == 2
-    expect(try VideoGenerationSettings.completionLimit(requested: 8, prompt: 70, context: 70))
-      .to(throwError())
-    expect(try VideoGenerationSettings.completionLimit(requested: 8, prompt: 70, context: nil)) == 8
   }
 
   func testVideoProgressUsesRequestLocalExpandedPositionsAndFinishesOnce() throws {

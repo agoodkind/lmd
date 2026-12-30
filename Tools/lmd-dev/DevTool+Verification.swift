@@ -11,8 +11,7 @@ import Foundation
 import LMDToolSupport
 
 extension DevTool {
-  private static let verificationRoot = URL(
-    fileURLWithPath: "/Volumes/Scratch/tmp", isDirectory: true)
+  private static let verificationRoot = FileManager.default.temporaryDirectory
   private static let verificationPrefix = "lmd-verify."
 
   private struct Fingerprint: Equatable {
@@ -125,7 +124,7 @@ extension DevTool {
   }
 
   private func fingerprint(_ root: URL) throws -> [URL: Fingerprint] {
-    let resources = ["default.metallib", "swiftlm/SwiftLM", "swiftlm/LICENSE.ggml"]
+    let resources = ["default.metallib"]
     let paths = (productBinaries + resources).map { name in
       root.appending(path: name)
     }
@@ -178,7 +177,7 @@ extension DevTool {
   }
 
   private func checkRelease(_ root: URL) throws {
-    for name in productBinaries + ["swiftlm/SwiftLM"] {
+    for name in productBinaries {
       let file = root.appending(path: name)
       guard fileManager.isExecutableFile(atPath: file.path) else {
         throw ToolError.failure("Expected an executable at \(file.path).")
@@ -186,19 +185,11 @@ extension DevTool {
       _ = try runPassthrough("codesign", ["--verify", "--strict", file.path])
     }
     let resources = [
-      "default.metallib", "swiftlm/default.metallib", "swiftlm/LICENSE.ggml",
+      "default.metallib",
       "mlx-swift_Cmlx.bundle/Contents/Info.plist",
-      "mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib", "pdf.sb",
+      "mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib",
     ]
     for name in resources { _ = try verifyDigest(root.appending(path: name)) }
-    for (name, command) in compatibilityCommandLinks {
-      let link = root.appending(component: name)
-      guard
-        link.resolvingSymlinksInPath()
-          == root.appending(component: command).resolvingSymlinksInPath(),
-        try fileManager.destinationOfSymbolicLink(atPath: link.path) == command
-      else { throw ToolError.failure("Expected \(name) to link to \(command).") }
-    }
   }
 
   func verifyReleasePackage() throws {

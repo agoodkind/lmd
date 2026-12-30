@@ -10,7 +10,7 @@
 //  show up under the same subsystem as every other log in lmd.
 //
 //  Standard fields on every line:
-//      phase=<name> ts_mono=<ns> model=<id> model_kind=<chat|embedding|video>
+//      phase=<name> ts_mono=<ns> model=<id> model_kind=<embedding|video>
 //      load_id=<uuid|none> backend_obj=<addr|none> request_id=<uuid|none>
 //      mlx_active=<bytes> mlx_cache=<bytes> mlx_peak=<bytes> [extras]
 //

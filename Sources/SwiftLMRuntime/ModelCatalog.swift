@@ -8,34 +8,47 @@
 
 import AppLogger
 import Foundation
-import MLXVLM
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ModelCatalog")
-private let signposter = AppLogger.signposter(category: "Performance")
 
 // MARK: - ModelCatalog
 
 /// Discovers MLX models on disk and exposes them as ``ModelDescriptor``s.
 ///
 /// The catalog walks a set of root directories (typically `~/.lmstudio/models`
-/// and the HF hub cache) for directories with a configuration and weights.
+/// and the HF hub cache) and yields one descriptor per model. A "model"
+/// is a directory that contains a `config.json` file. That is the convention
+/// both LM Studio and HuggingFace use.
 public struct ModelCatalog {
   public let roots: [String]
-  let fileManager: FileManager
+  private let fileManager: FileManager
 
   public init(roots: [String], fileManager: FileManager = .default) {
     self.roots = roots
     self.fileManager = fileManager
   }
 
-  /// Convenience initializer with the machine's default roots.
-  public static var defaultRoots: [String] {
+  public static func defaultRoots(
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) throws -> [String] {
     let home = NSHomeDirectory()
-    return [
+    let defaults = [
       "\(home)/.lmstudio/models",
       "\(home)/.cache/huggingface/hub",
     ]
+    guard let value = environment["LMD_MODEL_ROOTS_JSON"] else { return defaults }
+    do {
+      let paths = try JSONDecoder().decode([String].self, from: Data(value.utf8))
+      guard paths.allSatisfy({ $0.hasPrefix("/") }) else { throw InvalidRoots() }
+      return defaults + paths
+    } catch {
+      throw InvalidRoots()
+    }
+  }
+
+  private struct InvalidRoots: Error, CustomStringConvertible {
+    let description = "Set LMD_MODEL_ROOTS_JSON to a JSON array of absolute paths."
   }
 
   // MARK: - Discovery
@@ -50,8 +63,6 @@ public struct ModelCatalog {
   /// keep the entry with the larger size (actual weights beat empty
   /// snapshot stubs) and drop the duplicate.
   public func allModels() -> [ModelDescriptor] {
-    let interval = signposter.beginInterval("catalog.scan", id: signposter.makeSignpostID())
-    defer { signposter.endInterval("catalog.scan", interval) }
     var results: [ModelDescriptor] = []
     for root in roots where fileManager.fileExists(atPath: root) {
       results.append(contentsOf: models(under: root))
@@ -69,8 +80,8 @@ public struct ModelCatalog {
       }
     }
 
-    var deduped = Array(bySlug.values) + ggufModels()
-    deduped.sort { ($0.displayName.lowercased(), $0.id) < ($1.displayName.lowercased(), $1.id) }
+    var deduped = Array(bySlug.values)
+    deduped.sort { $0.displayName.lowercased() < $1.displayName.lowercased() }
     return deduped
   }
 
@@ -94,13 +105,9 @@ public struct ModelCatalog {
         log.debug("catalog.skipped_no_weights path=\(dir, privacy: .public)")
         return .keepWalking
       }
-      let descriptor = makeDescriptor(path: dir)
-      let capabilities = descriptor.capabilities
-      guard
-        descriptor.kind != .chat || capabilities.text || capabilities.vision
-          || capabilities.audio || capabilities.video
-      else { return .keepWalking }
-      out.append(descriptor)
+      if let model = makeDescriptor(path: dir) {
+        out.append(model)
+      }
       // Stop descending once we found a model directory.
       return .stopDescending
     }
@@ -120,14 +127,7 @@ public struct ModelCatalog {
       // An unreadable directory has no listable weights, so treat it as empty.
       return false
     }
-    let weightSuffixes = [".safetensors", ".npz", ".bin", ".pth"]
-    return entries.contains { entry in
-      let name = entry.lowercased()
-      guard weightSuffixes.contains(where: { name.hasSuffix($0) }) else { return false }
-      var isDirectory: ObjCBool = false
-      return fileManager.fileExists(atPath: "\(dir)/\(entry)", isDirectory: &isDirectory)
-        && !isDirectory.boolValue
-    }
+    return entries.contains { $0.lowercased().hasSuffix(".safetensors") }
   }
 
   private enum WalkStep { case keepWalking, stopDescending }
@@ -146,7 +146,7 @@ public struct ModelCatalog {
     }
   }
 
-  private func makeDescriptor(path: String) -> ModelDescriptor {
+  private func makeDescriptor(path: String) -> ModelDescriptor? {
     // HF hub cache layout: ~/.cache/huggingface/hub/models--<pub>--<name>/snapshots/<sha>
     // The last path component is a 40-char sha. Walk up two levels to
     // find `models--<pub>--<name>` and translate it into a human slug.
@@ -166,8 +166,7 @@ public struct ModelCatalog {
       // dir, but defensive so a weird cache layout cannot poison the
       // list.
       log.debug("catalog.refs_skipped path=\(path, privacy: .public)")
-      return ModelDescriptor(
-        id: path, displayName: last, path: path, sizeBytes: 0, slug: nil, kind: .chat)
+      return nil
     }
 
     let displayName: String
@@ -197,11 +196,26 @@ public struct ModelCatalog {
       }
     }
 
-    let kind = Self.inferModelKind(
-      modelDir: path, displayName: displayName, slug: slug, fileManager: fileManager)
-    let capabilities = Self.inferModelCapabilities(
-      modelDir: path, kind: kind, fileManager: fileManager)
-    var descriptor = ModelDescriptor(
+    let config: EmbeddingConfigFile
+    do {
+      let data = try Data(
+        contentsOf: URL(fileURLWithPath: path).appendingPathComponent("config.json"))
+      config = try JSONDecoder().decode(EmbeddingConfigFile.self, from: data)
+    } catch {
+      return nil
+    }
+    let kind: ModelKind
+    let capabilities: ModelCapabilities
+    if config.isNVIDIAMistralBidirectional {
+      kind = .embedding
+      capabilities = .textOnly
+    } else {
+      kind = .video
+      capabilities = Self.inferModelCapabilities(
+        modelDir: path, kind: kind, fileManager: fileManager)
+      guard capabilities.video else { return nil }
+    }
+    return ModelDescriptor(
       id: path,
       displayName: displayName,
       path: path,
@@ -210,111 +224,34 @@ public struct ModelCatalog {
       kind: kind,
       capabilities: capabilities
     )
-    descriptor.checkpointRevision = checkpointRevision(for: descriptor)
-    return descriptor
   }
 
-}
-
-// MARK: - ModelCatalog
-
-extension ModelCatalog {
-  /// Classify a directory that already contains `config.json`.
-  public static func inferModelKind(
-    modelDir: String,
-    displayName: String,
-    slug: String?,
-    fileManager: FileManager
-  ) -> ModelKind {
-    let config = jsonObject(at: "\(modelDir)/config.json", fileManager: fileManager)
-    let architectures = config?["architectures"] as? [String] ?? []
-    let modelType = config?["model_type"] as? String
-    let codeEmbedding = ModelKind.qwen2CodeEmbedding(
-      architectures: architectures,
-      dimensions: config?["matryoshka_dims"] as? [Int] ?? [],
-      promptNames: config?["prompt_names"] as? [String] ?? [],
-      taskNames: config?["task_names"] as? [String] ?? [])
-    if let kind = declaredModelKind(
-      modelDir: modelDir,
-      modelType: modelType,
-      architectures: architectures,
-      codeEmbedding: codeEmbedding)
-    {
-      return kind
-    }
-    // SwiftLM serves reranking through the chat host, including sentence-transformer checkpoints.
-    if architectures.contains("ModernBertForSequenceClassification")
-      || architectures.contains("XLMRobertaForSequenceClassification")
-    {
-      return .chat
-    }
-    if fileManager.fileExists(atPath: "\(modelDir)/sentence_bert_config.json") {
-      return .embedding
-    }
-    if fileManager.fileExists(atPath: "\(modelDir)/modules.json") {
-      return .embedding
-    }
-    if architectures.contains(where: architectureLooksEmbedding) {
-      return .embedding
-    }
-    if let mt = modelType {
-      let types = [
-        "bert", "embedding_gemma2", "embedding_gemma2_text", "mistralbidirectional",
-        "modernbert", "nomic_bert", "xlm-roberta", "mpnet",
-      ]
-      if types.contains(mt.lowercased()) {
-        return .embedding
-      }
-    }
-    return heuristicNameKind(displayName: displayName, slug: slug)
-  }
-
-  /// Report the inputs that the model's route accepts.
   public static func inferModelCapabilities(
     modelDir: String,
     kind: ModelKind,
     fileManager: FileManager
   ) -> ModelCapabilities {
-    if kind == .embedding {
-      return embeddingCapabilities(modelDir: modelDir, fileManager: fileManager)
-    }
-    guard let config = jsonObject(at: "\(modelDir)/config.json", fileManager: fileManager) else {
+    guard kind != .embedding else {
       return .textOnly
     }
-    let family = stringValue(config["model_type"])
-    if let capabilities = checkpointMediaCapabilities(
-      family: family,
-      encodeModel: { try JSONSerialization.data(withJSONObject: config) },
-      modelDir: modelDir,
-      fileManager: fileManager)
-    {
-      return capabilities
+    guard
+      let config = jsonObject(
+        at: "\(modelDir)/config.json",
+        fileManager: fileManager
+      )
+    else {
+      return .textOnly
     }
     let metadata = modelMetadata(modelDir: modelDir, config: config, fileManager: fileManager)
-    if family == "qwen4_moe" {
-      // The MLX text checkpoint keeps media token IDs but omits the vision tower.
-      guard hasValue(config["vision_config"]),
-        hasValue(config["vision_start_token_id"]),
-        hasValue(config["image_token_id"]),
-        hasValue(config["video_token_id"]),
-        metadata.contains(where: { processor in
-          hasValue(processor["image_processor_type"]) && hasValue(processor["temporal_patch_size"])
-        })
-      else {
-        return .textOnly
-      }
-      return ModelCapabilities(
-        text: true, vision: true, video: true, videoSamplingFPS: qwenFamilySamplingFPS()
-      )
-    }
-    if qwen25VLSupportsVideo(config: config, metadata: metadata) {
+    if qwen25VLSupportsVideo(config: config, metadata: metadata)
+      || (["qwen2_vl", "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"]
+        .contains(stringValue(config["model_type"]) ?? "")
+        && hasValue(config["vision_config"]) && hasValue(config["video_token_id"]))
+    {
       return ModelCapabilities(
         text: true, vision: true, video: true,
         videoSamplingFPS: qwenFamilySamplingFPS()
       )
-    }
-    if qwen25VLSupportsVision(config: config) {
-      return ModelCapabilities(text: true, vision: true, video: false)
     }
     if let smolVLMFPS = smolVLM2VideoSamplingFPS(config: config, metadata: metadata) {
       return ModelCapabilities(
@@ -329,8 +266,10 @@ extension ModelCatalog {
     return .textOnly
   }
 
-  /// The video route uses the Qwen processor's default rate unless the request specifies a rate.
-  static func qwenFamilySamplingFPS() -> Double {
+  /// The Qwen2-VL, Qwen2.5-VL, and Qwen3-VL Swift processors hardcode a 2.0
+  /// FPS resampling rate. We declare that value as the model default while
+  /// still allowing callers to request a different route extraction rate.
+  private static func qwenFamilySamplingFPS() -> Double {
     2.0
   }
 
@@ -364,10 +303,8 @@ extension ModelCatalog {
     metadata: [[String: Any]]
   ) -> Double? {
     let isGemma4 =
-      stringValue(config["model_type"])?.lowercased().hasPrefix("gemma4") == true
-      || metadata.contains { json in
-        stringValue(json["processor_class"])?.contains("Gemma4") == true
-      }
+      stringValue(config["model_type"]) == "gemma4"
+      && hasValue(config["vision_config"])
     guard isGemma4 else {
       return nil
     }
@@ -377,28 +314,6 @@ extension ModelCatalog {
       }
     }
     return 2.0
-  }
-
-  private static func architectureLooksEmbedding(_ arch: String) -> Bool {
-    if arch == "ModernBertModel" || arch == "ModernBertForMaskedLM" { return true }
-    let pattern =
-      "^(Bert|XLMRoberta|MPNet|NomicBert|JinaBert|GTE|SnowflakeArcticEmbed|RobertaForMaskedLM|MistralBiDirectional)"
-    guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-      return false
-    }
-    let range = NSRange(location: 0, length: (arch as NSString).length)
-    return re.firstMatch(in: arch, options: [], range: range) != nil
-  }
-
-  private static func heuristicNameKind(displayName: String, slug: String?) -> ModelKind {
-    let hay = (displayName + " " + (slug ?? "")).lowercased()
-    if hay.contains("embed") {
-      return .embedding
-    }
-    if hay.contains("bge") {
-      return .embedding
-    }
-    return .chat
   }
 
   private static func modelMetadata(
@@ -505,7 +420,7 @@ extension ModelCatalog {
     ]
     guard
       let enumerator = fileManager.enumerator(
-        at: URL(fileURLWithPath: path).resolvingSymlinksInPath(),
+        at: URL(fileURLWithPath: path),
         includingPropertiesForKeys: [.fileSizeKey, .isSymbolicLinkKey, .isRegularFileKey],
         options: options
       )

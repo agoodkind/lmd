@@ -2,16 +2,11 @@
 //  main.swift
 //  lmd-model-host
 //
-//  Dials the broker's host Mach service, identifies itself with the stdin
-//  spawn token, loads its model, and serves requests for its kind. Chat proxies
-//  through a child SwiftLM HTTP server owned by this helper. Exits when the
-//  broker drops the session or closes stdin.
 //
 
 import AppLogger
 import Darwin
 import Foundation
-import LMDServeSupport
 import SwiftLMEmbed
 import SwiftLMHostProtocol
 import SwiftLMMetrics
@@ -26,21 +21,6 @@ import XPC
 
 AppLogger.bootstrap(subsystem: "io.goodkind.lmd")
 private let log = AppLogger.logger(category: "ModelHost")
-
-let mediaMode = CommandLine.arguments.dropFirst()
-
-if mediaMode.elementsEqual([MediaRecognition.hostArgument]) {
-  Task {
-    do {
-      try await runRecognitionHost()
-      exit(EXIT_SUCCESS)
-    } catch {
-      log.error("recognition.failed kind=\(String(reflecting: type(of: error)), privacy: .public)")
-      exit(EXIT_FAILURE)
-    }
-  }
-  dispatchMain()
-}
 
 guard let args = HostArguments.parse(Array(CommandLine.arguments.dropFirst())) else {
   FileHandle.standardError.write(Data("lmd-model-host: bad arguments\n".utf8))
@@ -93,32 +73,6 @@ final class SessionBox: @unchecked Sendable {
 }
 let box = SessionBox()
 
-// Holds the SwiftLM child PID (chat only) so a signal handler can reap it
-// synchronously. ChatHost is an actor, and broker eviction sends SIGTERM via
-// Process.terminate(); an async hop to the actor would not finish before this
-// helper dies, which is exactly how the child gets orphaned to launchd. The
-// signal handler reads this PID and SIGKILLs the child directly. Zero for
-// embedding and video, which run in-process with no child.
-final class ChildReaper: @unchecked Sendable {
-  private let lock = NSLock()
-  private var pid: pid_t = 0
-  func update(_ newPID: pid_t) {
-    lock.lock()
-    pid = newPID
-    lock.unlock()
-  }
-  func killNow() {
-    lock.lock()
-    let target = pid
-    pid = 0
-    lock.unlock()
-    if target > 0 {
-      kill(target, SIGKILL)
-    }
-  }
-}
-let childReaper = ChildReaper()
-
 // The embedding backend, loaded after dial-in. nil for non-embedding kinds,
 // which routes their requests to their own host below.
 let embeddingHost: EmbeddingHost?
@@ -128,8 +82,7 @@ if args.kind == .embedding {
   }
   embeddingHost = EmbeddingHost(
     modelPath: args.modelPath,
-    tuning: args.embeddingRuntimeTuning(),
-    admittedContextLength: args.contextLength
+    tuning: args.embeddingRuntimeTuning()
   )
 } else {
   embeddingHost = nil
@@ -145,29 +98,10 @@ if args.kind == .video {
   videoHost = nil
 }
 
-let chatRequests = ChatRequestRegistry()
-let chatHost: ChatHost?
-do {
-  if args.kind == .chat {
-    chatHost = try ChatHost(
-      modelPath: args.modelPath,
-      binaryPath: args.swiftLMBinaryPath,
-      logPath: args.swiftLMLogPath,
-      contextLength: args.contextLength,
-      chatOptions: args.chatOptions,
-      promptLimit: args.promptLimit
-    ) { pid in childReaper.update(pid) }
-  } else {
-    chatHost = nil
-  }
-} catch {
-  FileHandle.standardError.write(Data("lmd-model-host: chat init failed: \(error)\n".utf8))
-  exit(2)
-}
+let requests = RequestRegistry()
 
 let exitAfterShutdown: @Sendable (Int32) -> Void = { code in
   Task {
-    await chatHost?.shutdown()
     // Flush the last batch of metrics and spans before the short-lived helper
     // exits, or the collector never sees the final request's telemetry.
     #if canImport(SwiftLMMetricsOTel)
@@ -186,7 +120,7 @@ do {
     incomingMessageHandler: { (inbound: HostInbound) -> (any Encodable)? in
       switch inbound {
       case .control(.cancel(let id)):
-        chatRequests.cancel(id)
+        requests.cancel(id)
         return nil
       case .control(.applyPowerThrottle(let level)):
         // Only embedding has a GPU cache to shrink; video is unaffected.
@@ -202,7 +136,7 @@ do {
               .failed(requestID: request.requestID, message: "embedding host not initialized"))
             return nil
           }
-          chatRequests.start(
+          requests.start(
             request, host: embeddingHost, send: box.send, complete: box.sendMetricsSnapshot)
         case .video:
           guard let videoHost else {
@@ -210,15 +144,8 @@ do {
               .failed(requestID: request.requestID, message: "video host not initialized"))
             return nil
           }
-          chatRequests.start(
+          requests.start(
             request, host: videoHost, send: box.send, complete: box.sendMetricsSnapshot)
-        case .chat:
-          guard let chatHost else {
-            box.send(.failed(requestID: request.requestID, message: "chat host not initialized"))
-            return nil
-          }
-          chatRequests.start(
-            request, host: chatHost, send: box.send, complete: box.sendMetricsSnapshot)
         }
         return nil
       }
@@ -251,21 +178,7 @@ let loadHost: @Sendable () async -> Void = {
       exit(1)
     }
   }
-  if let chatHost {
-    do {
-      try await chatHost.load()
-    } catch {
-      FileHandle.standardError.write(Data("lmd-model-host: load failed: \(error)\n".utf8))
-      log.error("host.load_failed err=\(String(describing: error), privacy: .public)")
-      exitAfterShutdown(1)
-      return
-    }
-  }
-  if let chatHost {
-    if let stats = await chatHost.stats() { box.send(stats.frame) }
-  } else {
-    box.send(HostMemory.currentStats().frame)
-  }
+  box.send(HostMemory.currentStats())
   box.send(.ready)
   log.notice("host.ready model=\(args.modelPath, privacy: .public)")
 }
@@ -274,15 +187,8 @@ let loadHost: @Sendable () async -> Void = {
 let statsTimer = DispatchSource.makeTimerSource(queue: .global())
 statsTimer.schedule(deadline: .now() + 2, repeating: 2)
 statsTimer.setEventHandler {
-  if let chatHost {
-    Task {
-      if let stats = await chatHost.stats() { box.send(stats.frame) }
-      box.sendMetricsSnapshot()
-    }
-  } else {
-    box.send(HostMemory.currentStats().frame)
-    box.sendMetricsSnapshot()
-  }
+  box.send(HostMemory.currentStats())
+  box.sendMetricsSnapshot()
 }
 statsTimer.resume()
 
@@ -292,24 +198,6 @@ DispatchQueue.global().async {
   log.notice("host.stdin_eof exiting")
   exitAfterShutdown(0)
 }
-
-// Reap the SwiftLM child and exit promptly on SIGTERM/SIGINT. Broker eviction
-// calls Process.terminate(), which is SIGTERM; without this handler the default
-// disposition kills this helper first and leaves the child reparented to launchd.
-// Ignore the default action so the dispatch source receives the signal.
-signal(SIGTERM, SIG_IGN)
-signal(SIGINT, SIG_IGN)
-let signalReap: @Sendable () -> Void = {
-  log.notice("host.signal_reap killing child and exiting")
-  childReaper.killNow()
-  exit(0)
-}
-let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
-let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
-sigtermSource.setEventHandler(handler: signalReap)
-sigintSource.setEventHandler(handler: signalReap)
-sigtermSource.resume()
-sigintSource.resume()
 
 Task { await loadHost() }
 dispatchMain()

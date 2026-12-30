@@ -24,7 +24,7 @@ private let defaultVideoTimeoutSeconds: Double = 1_800
 /// Default maximum tokens for the video acceptance request.
 private let defaultVideoMaxTokens = 96
 /// Frames-per-second the video acceptance request samples at.
-private let videoSampleFPS: Double = 1
+private let videoSampleFPS: Double = 16
 /// Maximum frames the video acceptance request samples.
 private let videoSampleMaxFrames = 16
 /// The `/health` poll interval, in seconds. Shared with the log-smoke pause.
@@ -45,6 +45,7 @@ struct SmokeConfiguration {
   let host: String
   let port: Int
   let useRunningDaemon: Bool
+  let embeddingModel: String?
   let videoModel: String
   let videoSampleFile: URL?
   let videoTimeoutSeconds: TimeInterval
@@ -77,6 +78,7 @@ struct SmokeConfiguration {
       port = Int.random(in: ephemeralPortRangeStart..<ephemeralPortRangeEnd)
     }
 
+    embeddingModel = environment["LMD_EMBEDDING_MODEL"]
     videoModel = environment["LMD_VIDEO_MODEL"] ?? defaultVideoModel
     if let samplePath = environment["LMD_VIDEO_SAMPLE_FILE"], !samplePath.isEmpty {
       videoSampleFile = URL(fileURLWithPath: samplePath).standardizedFileURL
@@ -286,18 +288,6 @@ extension DevTool {
     }
     let runner = SmokeRunner(configuration: configuration)
     try await runner.run()
-  }
-
-  func tuiQA(target: String?) throws {
-    _ = try runCaptured("tmux", ["-V"])
-    var env = ProcessInfo.processInfo.environment
-    env["LMD_BINARY_DIR"] = releaseBuildDirectory().path
-    var args = ["qa"]
-    if let target {
-      args.append(target)
-    }
-    try runPassthrough(
-      releaseBuildDirectory().appendingPathComponent("lmd").path, args, environment: env)
   }
 
   func logSmoke() throws {

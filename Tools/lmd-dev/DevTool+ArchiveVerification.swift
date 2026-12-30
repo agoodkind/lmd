@@ -95,8 +95,8 @@ extension DevTool {
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let input = try Data(contentsOf: patches.appending(component: "manifest.json"))
     let manifest = try decoder.decode(VerificationManifest.self, from: input)
-    guard let source = manifest.sources.last, let name = source.patches.last?.path else {
-      throw ToolError.failure("The final archive needs a patch for the corruption check.")
+    guard let source = manifest.sources.first, let name = source.patches.first?.path else {
+      throw ToolError.failure("The allocator check requires a patch.")
     }
     let patch = patches.appending(path: name)
     let stamp = root.appending(path: "Products/Patched/inputs")
@@ -132,14 +132,14 @@ extension DevTool {
   func verifyArchives() throws {
     Output.debug("archive.verification_started")
     try withVerificationDirectory(verifyArchives(in:))
-    try writeLine("Verified all three package manifests after both invalid inputs.")
+    try writeLine("Verified both package manifests after both invalid inputs.")
   }
 
   private func verifyArchives(in root: URL) throws {
     Output.debug("archive.verifying path=\(root.path)")
     try copyVerificationInputs(to: root)
     let prepared = root.appending(path: "Products/Patched")
-    let packages = ["SwiftLM", "SwiftLM/mlx-swift", "SwiftLM/mlx-swift-lm"]
+    let packages = ["mlx-swift", "mlx-swift-lm"]
     let files = packages.map { package in
       prepared.appending(path: package + "/Package.swift")
     }

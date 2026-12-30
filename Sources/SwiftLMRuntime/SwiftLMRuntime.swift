@@ -8,11 +8,7 @@
 
 import Foundation
 
-/// Namespace for high-level orchestration primitives.
-///
-/// Holds the model catalog, request router, eviction policy, headroom policy,
-/// and fan coordinator. Does not know about HTTP wire formats or terminal
-/// rendering. Those live in their respective layers.
+/// LMD uses this module for model discovery, memory admission and routing.
 public enum SwiftLMRuntime {
   public static let version = "0.1.0"
 }

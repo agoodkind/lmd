@@ -1,19 +1,22 @@
 import Foundation
+import Hummingbird
+import HummingbirdTesting
 import Nimble
 import SwiftLMCore
 import SwiftLMHostProtocol
+import SwiftLMMetrics
 import SwiftLMRuntime
 import XCTest
 
 @testable import LMDServeSupport
+@testable import lmd_serve
 
-final class FakeModelServer: ModelServer, @unchecked Sendable {
+private final class FakeModelServer: ModelServer, @unchecked Sendable {
   let modelID: String
   let sizeBytes: Int64
   var isRunning = true
 
   private let framesFor: @Sendable (BackendRequest) -> [BackendFrame]
-  private let pending: AsyncThrowingStream<BackendFrame, Error>?
   private let lock = NSLock()
   private var request: BackendRequest?
 
@@ -26,13 +29,11 @@ final class FakeModelServer: ModelServer, @unchecked Sendable {
   init(
     modelID: String,
     sizeBytes: Int64,
-    pending: AsyncThrowingStream<BackendFrame, Error>? = nil,
     framesFor: @escaping @Sendable (BackendRequest) -> [BackendFrame]
   ) {
     self.modelID = modelID
     self.sizeBytes = sizeBytes
     self.framesFor = framesFor
-    self.pending = pending
   }
 
   func spawn() {}
@@ -43,7 +44,6 @@ final class FakeModelServer: ModelServer, @unchecked Sendable {
     self.request = request
     lock.unlock()
     let frames = framesFor(request)
-    if let pending { return pending }
     return AsyncThrowingStream { continuation in
       for frame in frames {
         continuation.yield(frame)
@@ -62,166 +62,78 @@ final class FakeModelServer: ModelServer, @unchecked Sendable {
 }
 
 final class ModelServerRequestsTests: XCTestCase {
-  func testCacheActionsUseTheSelectedHostAndReturnItsStatistics() async throws {
-    let statistics = Data(#"{"entries":2,"disk_entries":1}"#.utf8)
-    let server = FakeModelServer(modelID: "tiny", sizeBytes: 42) { request in
-      [
-        .responseStarted(
-          requestID: request.requestID, statusCode: 200, contentType: "application/json"),
-        .chunk(requestID: request.requestID, data: statistics),
+  func testBrokerRoutesAndTelemetry() async throws {
+    SwiftLMMetrics.bootstrap(process: "lmd-serve", sourceID: "broker")
+    let video = videoModel()
+    let embedding = ModelDescriptor(
+      id: "nv", displayName: "nv", path: "/nv", sizeBytes: 42, kind: .embedding)
+    let encoded = try await VideoFrameCodec.encode(
+      result: .buffered(
+        statusCode: 200, contentType: "application/json",
+        body: Data(#"{"object":"chat.completion"}"#.utf8)), requestID: UUID())
+    let videoServer = FakeModelServer(modelID: video.id, sizeBytes: video.sizeBytes) { request in
+      encoded.map { rekey($0, to: request.requestID) }
+    }
+    let embedServer = FakeModelServer(modelID: embedding.id, sizeBytes: embedding.sizeBytes) {
+      request in
+      let (dims, payload) = VectorBlob.encode([[1, 0]])
+      return [
+        .vectors(requestID: request.requestID, dims: dims, payload: payload),
+        .usage(requestID: request.requestID, promptTokens: 1, completionTokens: 0),
         .done(requestID: request.requestID),
       ]
     }
-    for action in [PromptCacheAction.inspect, .clear] {
-      let result = try await promptCacheResult(server: server, action: action)
-      guard case .buffered(200, _, let body) = result else {
-        fail("The cache host must return a JSON reply.")
-        return
-      }
-      expect(body) == statistics
-      expect(server.lastRequest?.cacheAction) == action
-      expect(server.lastRequest?.stream) == false
-    }
-  }
-
-  func testNonGenerationRoutesDoNotStartStreams() async throws {
-    let body = Data(#"{"model":"tiny","prompt":"hi","stream":true}"#.utf8)
-    let server = FakeModelServer(modelID: "tiny", sizeBytes: 42) { request in
-      [
-        .responseStarted(
-          requestID: request.requestID, statusCode: 200, contentType: "application/json"),
-        .done(requestID: request.requestID),
-      ]
-    }
-    for endpoint in [
-      OpenAIChatEndpoint.tokenize, .detokenize, .countTokens, .applyTemplate, .judgments,
-      .rerank, .systemOne,
-    ] {
-      let ingress = try parseChatIngress(endpoint: endpoint, bodyData: body)
-      let request = prepareChatRequest(
-        ingress: ingress,
-        bodyData: body,
-        json: ingress.json,
-        model: ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny")
-      )
-      _ = try await completeChatWithModelServer(
-        server: server, request: request, requestID: UUID(), headers: [:])
-      expect(server.lastRequest?.endpointPath) == endpoint.path
-      expect(server.lastRequest?.stream) == false
-    }
-  }
-
-  func testBufferedChatResponseRoundTripsBodyAndRequestMetadata() async throws {
-    let body = Data(#"{"id":"chatcmpl-test"}"#.utf8)
-    let server = FakeModelServer(modelID: "model-a", sizeBytes: 42) { request in
-      [
-        .responseStarted(
-          requestID: request.requestID,
-          statusCode: 201,
-          contentType: "application/json; charset=utf-8"
-        ),
-        .chunk(requestID: request.requestID, data: body),
-        .done(requestID: request.requestID),
-      ]
-    }
-    let prepared = preparedChatRequest(wantsStream: false)
-
-    let result = try await completeChatWithModelServer(
-      server: server,
-      request: prepared,
-      requestID: UUID(),
-      headers: ["X-Test": "1"]
+    let router = ModelRouter(
+      reserveBytes: 0,
+      memoryProbe: { MemoryReading(availableBytes: 1_000_000, underPressure: false) },
+      spawner: { model, _, _ in model.kind == .video ? videoServer : embedServer })
+    let config = try loadBrokerConfig(from: Data("[broker]\nprometheus_metrics = true".utf8))
+    let state = BrokerState(
+      catalog: ModelCatalog(roots: []), router: router, config: config, models: [video, embedding],
+      aliasStore: LoadedAliasStore(), pendingSpawns: PendingSpawns(), hostServers: HostServerStore()
     )
-
-    guard case .buffered(let statusCode, let contentType, let decodedBody) = result else {
-      fail("expected buffered result")
-      return
-    }
-    expect(statusCode) == 201
-    expect(contentType) == "application/json"
-    expect(decodedBody) == body
-    expect(server.lastRequest?.kind) == .chat
-    expect(server.lastRequest?.endpointPath) == "/v1/chat/completions"
-    expect(server.lastRequest?.headers["X-Test"]) == "1"
-  }
-
-  func testCancellationBeforeHeadersClosesTheFrameReader() async throws {
-    let request = preparedChatRequest(wantsStream: true)
-    try await checkCancellationBeforeHeaders { server in
-      try await completeChatWithModelServer(
-        server: server, request: request, requestID: UUID(), headers: [:])
-    }
-  }
-
-  func testEmbeddingDisconnectCancelsThePendingFrameReader() async throws {
-    try await checkCancellationBeforeHeaders { server in
-      try await embedWithModelServer(server: server, inputs: ["pending"], requestID: UUID())
-    }
-  }
-
-  func testEarlyEmbeddingDisconnectSkipsSubmission() async throws {
-    let server = FakeModelServer(modelID: "tiny", sizeBytes: 1) { _ in [] }
-    let task = Task {
-      withUnsafeCurrentTask { $0?.cancel() }
-      return try await embedWithModelServer(server: server, inputs: ["canceled"], requestID: UUID())
-    }
-    do {
-      _ = try await task.value
-      fail("A canceled embedding must stop before submission.")
-    } catch {
-      guard error is CancellationError else { throw error }
-    }
-    expect(server.lastRequest == nil) == true
-  }
-
-  func testVideoCancellationBeforeHeadersClosesStreamingAndBufferedFrameReaders() async throws {
-    for wantsStream in [true, false] {
-      let request = routeRequest(model: videoModel(), wantsStream: wantsStream)
-      try await checkCancellationBeforeHeaders { server in
-        try await completeVideoChatWithModelServer(
-          server: server, request: request, requestID: UUID())
+    let routes = Router<BasicRequestContext>()
+    registerRoutes(on: routes, state: state)
+    let clip = FileManager.default.temporaryDirectory.appendingPathComponent(
+      UUID().uuidString + ".mov")
+    try Data([1]).write(to: clip)
+    defer { try? FileManager.default.removeItem(at: clip) }
+    let path = "/v1/chat/completions"
+    let body = """
+      {"model":"Video","messages":[{"role":"user","content":[
+        {"type":"video_url","video_url":{"url":"\(clip.absoluteString)","fps":16}}]}]}
+      """
+    try await Application(router: routes).test(.router) { client in
+      try await client.execute(
+        uri: path, method: .post, body: ByteBuffer(string: #"{"model":"text","messages":[]}"#)
+      ) { response in
+        expect(response.status) == .badRequest
+        expect(String(buffer: response.body).contains("video chat completions only")) == true
+      }
+      try await client.execute(uri: path, method: .post, body: ByteBuffer(string: body)) {
+        response in
+        expect(response.status) == .ok
+        expect(videoServer.lastRequest?.kind) == .video
+      }
+      try await client.execute(
+        uri: "/v1/embeddings", method: .post,
+        body: ByteBuffer(string: #"{"model":"nv","input":"sample"}"#)
+      ) { response in
+        expect(response.status) == .ok
+        expect(embedServer.lastRequest?.kind) == .embedding
+        expect(String(buffer: response.body).contains("embedding")) == true
+      }
+      try await client.execute(uri: "/metrics", method: .get) { response in
+        let metrics = String(buffer: response.body).split(separator: "\n")
+        let loaded = try XCTUnwrap(metrics.first { $0.hasPrefix("lmd_broker_loaded_models{") })
+        expect(loaded.split(separator: " ").last.flatMap { Double($0) }) == 2
+      }
+      try await client.execute(uri: "/swiftlmd/traces", method: .get) { response in
+        let traces = String(buffer: response.body)
+        expect(traces.contains("embedding")) == true
+        expect(traces.contains("video")) == true
       }
     }
-  }
-
-  func testStreamingChatResponsePropagatesRawBytes() async throws {
-    let chunk = Data("data: hello\n\n".utf8)
-    let server = FakeModelServer(modelID: "model-a", sizeBytes: 42) { request in
-      [
-        .responseStarted(
-          requestID: request.requestID,
-          statusCode: 200,
-          contentType: "text/event-stream"
-        ),
-        .chunk(requestID: request.requestID, data: chunk),
-        .done(requestID: request.requestID),
-      ]
-    }
-
-    let result = try await completeChatWithModelServer(
-      server: server,
-      request: preparedChatRequest(wantsStream: true),
-      requestID: UUID(),
-      headers: [:]
-    )
-
-    guard
-      case .streaming(let statusCode, let contentType, let events, let appendDoneFrame, _) = result
-    else {
-      fail("expected streaming result")
-      return
-    }
-    expect(statusCode) == 200
-    expect(contentType) == "text/event-stream"
-    expect(appendDoneFrame) == false
-    var received = Data()
-    for try await event in events {
-      if case .rawBytes(let data) = event {
-        received.append(data)
-      }
-    }
-    expect(received) == chunk
-    expect(server.lastRequest?.stream ?? false) == true
   }
 
   func testEmbeddingRequestRoundTripsVectorsAndUsageTokens() async throws {
@@ -241,7 +153,7 @@ final class ModelServerRequestsTests: XCTestCase {
       requestID: UUID()
     )
 
-    expect(result.output) == .vectors(expected)
+    expect(result.vectors) == expected
     expect(result.promptTokens) == 7
     expect(server.lastRequest?.kind) == .embedding
     expect(server.lastRequest?.stream ?? true) == false
@@ -355,7 +267,7 @@ final class ModelServerRequestsTests: XCTestCase {
       id: "/models/video",
       displayName: "Video",
       path: "/models/video",
-      kind: .chat,
+      kind: .video,
       capabilities: ModelCapabilities(video: true)
     )
     let server = FakeModelServer(modelID: model.id, sizeBytes: 0) { _ in [] }
@@ -387,60 +299,13 @@ final class ModelServerRequestsTests: XCTestCase {
   }
 }
 
-private func checkCancellationBeforeHeaders<Reply: Sendable>(
-  _ send: @escaping @Sendable (FakeModelServer) async throws -> Reply
-) async throws {
-  let pending = AsyncThrowingStream<BackendFrame, Error>.makeStream()
-  let sent = AsyncStream<Void>.makeStream()
-  let cancelled = AsyncStream<Void>.makeStream()
-  pending.continuation.onTermination = { reason in
-    if case .cancelled = reason { cancelled.continuation.yield(()) }
-    cancelled.continuation.finish()
-  }
-  let server = FakeModelServer(modelID: "tiny", sizeBytes: 1, pending: pending.stream) { _ in
-    sent.continuation.finish()
-    return []
-  }
-  let task = Task { try await send(server) }
-  var submission = sent.stream.makeAsyncIterator()
-  _ = await submission.next()
-  task.cancel()
-  do {
-    _ = try await task.value
-    fail("Cancellation must interrupt a pending response header.")
-  } catch {
-    guard error is CancellationError else { throw error }
-  }
-  var termination = cancelled.stream.makeAsyncIterator()
-  let event = await termination.next()
-  expect(event != nil) == true
-}
-
-private func preparedChatRequest(wantsStream: Bool) -> PreparedChatRequest {
-  let body = Data(#"{"model":"model-a","messages":[]}"#.utf8)
-  let model = ModelDescriptor(
-    id: "model-a",
-    displayName: "Model A",
-    path: "/models/a",
-    sizeBytes: 42
-  )
-  return PreparedChatRequest(
-    endpoint: .chatCompletions,
-    bodyData: body,
-    json: ["model": "model-a", "messages": []],
-    model: model,
-    wantsStream: wantsStream,
-    mediaInspection: OpenAIVideoInspection(videos: [])
-  )
-}
-
 private func videoModel() -> ModelDescriptor {
   ModelDescriptor(
     id: "/models/video",
     displayName: "Video",
     path: "/models/video",
     sizeBytes: 42,
-    kind: .chat,
+    kind: .video,
     capabilities: ModelCapabilities(video: true, videoSamplingFPS: 2)
   )
 }
@@ -460,15 +325,10 @@ private func routeRequest(
 
 private func rekey(_ frame: BackendFrame, to requestID: UUID) -> BackendFrame {
   switch frame {
-  case .responseStarted(_, let statusCode, let contentType):
-    return .responseStarted(
-      requestID: requestID, statusCode: statusCode, contentType: contentType)
   case .chunk(_, let data):
     return .chunk(requestID: requestID, data: data)
   case .vectors(_, let dims, let payload):
     return .vectors(requestID: requestID, dims: dims, payload: payload)
-  case let .matrices(_, dims, rows, payload):
-    return .matrices(requestID: requestID, dims: dims, rows: rows, payload: payload)
   case .usage(_, let promptTokens, let completionTokens):
     return .usage(
       requestID: requestID,

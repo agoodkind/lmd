@@ -437,7 +437,7 @@ public enum VideoChatRequestBuildError: Error, Equatable, CustomStringConvertibl
   public var description: String {
     switch self {
     case .invalidAudio:
-      return "Provide Base64 WAV audio in a user message."
+      return "Video requests do not support audio."
     case .unsupportedImage:
       return "Send still images and videos in separate requests."
     case .invalidIgnoreEOS:
@@ -491,7 +491,7 @@ public func makeMLXVLMVideoCompletionRequest(from bodyData: Data) throws
     let role = try videoMessageRole(roleName)
     let content = try videoMessageContent(message["content"])
     videos.append(contentsOf: content.videos)
-    videoMessages.append(try content.message(role: role))
+    videoMessages.append(content.message(role: role))
   }
 
   guard !videos.isEmpty else {
@@ -544,7 +544,7 @@ private struct VideoSampling: Decodable {
   }
 
   let includeUsage: Bool
-  let checked: AdapterSampling.Fields
+  let checked: MLXVLMVideoCompletionRequest.Sampling
 
   init(from decoder: Decoder) throws {
     do {
@@ -558,17 +558,14 @@ private struct VideoSampling: Decodable {
     } catch {
       throw VideoChatRequestBuildError.invalidStreamOptions
     }
-    var fields = try AdapterSampling.messageFields(from: decoder)
-    var values: AdapterSampling.Fields = [:]
-    if let temperature = fields.removeValue(forKey: "temperature") {
-      do {
-        try AdapterSampling.apply(["temperature": temperature], to: &values)
-      } catch {
-        throw VideoChatRequestBuildError.invalidTemperature
-      }
+    checked = try MLXVLMVideoCompletionRequest.Sampling(from: decoder)
+    let limit: Float = 2
+    if let temperature = checked.temperature, !(0...limit).contains(temperature) {
+      throw VideoChatRequestBuildError.invalidTemperature
     }
-    try AdapterSampling.apply(fields, to: &values)
-    checked = values
+    guard checked.isValid else {
+      throw VideoChatRequestBuildError.invalidSampling("Check the sampling limits.")
+    }
   }
 
   static func decode(_ data: Data) throws
@@ -578,14 +575,9 @@ private struct VideoSampling: Decodable {
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     do {
       let options = try decoder.decode(Self.self, from: data)
-      // Decode only validated options. Video URLs and prompts stay in the original request.
-      let sampling = try decoder.decode(
-        MLXVLMVideoCompletionRequest.Sampling.self, from: JSONEncoder().encode(options.checked))
-      return (sampling, options.includeUsage)
+      return (options.checked, options.includeUsage)
     } catch let error as VideoChatRequestBuildError {
       throw error
-    } catch let error as AnthropicMessages.Invalid {
-      throw VideoChatRequestBuildError.invalidSampling(error.localizedDescription)
     } catch {
       throw VideoChatRequestBuildError.invalidSampling("Use representable numeric values.")
     }
@@ -619,24 +611,10 @@ public func inspectOpenAIVideoInputs(in json: [String: Any]) throws -> OpenAIVid
 private struct ParsedVideoMessageContent {
   let text: String
   let videos: [OpenAIVideoInput]
-  var wavData: [Data] = []
 
-  func message(role: MLXVLMVideoMessage.Role) throws -> MLXVLMVideoMessage {
-    guard role == .user || wavData.isEmpty else {
-      throw VideoChatRequestBuildError.invalidAudio
-    }
-    return MLXVLMVideoMessage(
-      role: role, content: text, videoURLs: videos.map(\.fileURL), wavData: wavData)
+  func message(role: MLXVLMVideoMessage.Role) -> MLXVLMVideoMessage {
+    MLXVLMVideoMessage(role: role, content: text, videoURLs: videos.map(\.fileURL))
   }
-}
-
-private func videoWAV(_ audio: [String: String]?) throws -> Data {
-  let riffHeaderBytes = 8
-  guard let audio, audio["format"] == "wav", let encoded = audio["data"],
-    let data = Data(base64Encoded: String(encoded.trimmingPrefix("data:audio/wav;base64,"))),
-    data.starts(with: "RIFF".utf8), data.dropFirst(riffHeaderBytes).starts(with: "WAVE".utf8)
-  else { throw VideoChatRequestBuildError.invalidAudio }
-  return data
 }
 
 private func videoMessageRole(_ roleName: String) throws -> MLXVLMVideoMessage.Role {
@@ -661,7 +639,6 @@ private func videoMessageContent(_ rawContent: Any?) throws -> ParsedVideoMessag
   }
 
   var textParts: [String] = []
-  var wavData: [Data] = []
   var videos: [OpenAIVideoInput] = []
   for contentPart in contentParts {
     switch contentPart["type"] as? String {
@@ -672,7 +649,7 @@ private func videoMessageContent(_ rawContent: Any?) throws -> ParsedVideoMessag
     case "image_url", "input_image":
       throw VideoChatRequestBuildError.unsupportedImage
     case "input_audio":
-      wavData.append(try videoWAV(contentPart["input_audio"] as? [String: String]))
+      throw VideoChatRequestBuildError.invalidAudio
     case "video_url":
       videos.append(try parseOpenAIVideoContentPart(contentPart))
     default:
@@ -682,8 +659,7 @@ private func videoMessageContent(_ rawContent: Any?) throws -> ParsedVideoMessag
 
   return ParsedVideoMessageContent(
     text: textParts.joined(separator: "\n"),
-    videos: videos,
-    wavData: wavData
+    videos: videos
   )
 }
 

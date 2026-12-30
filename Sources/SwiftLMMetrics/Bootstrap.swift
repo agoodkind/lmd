@@ -5,11 +5,7 @@
 //  Created by Alexander Goodkind <alex@goodkind.io> on 2026-06-06.
 //  Copyright © 2026, all rights reserved.
 //
-//  Installs the metrics plane once at process start, beside AppLogger.bootstrap.
-//  The in-process SnapshotSink is always wired so the JSON routes, the broker
-//  merge, and the perf TUI tab work with no external infra. An OTLP export arm
-//  (built by SwiftLMMetricsOTel behind an env gate) joins the same
-//  MultiplexMetricsHandler when present.
+//  The broker serves local metrics whether or not the operator enables OTLP export.
 //
 
 import CoreMetrics
@@ -18,9 +14,7 @@ import Metrics
 
 /// Namespace for the metrics plane, mirroring AppLogger.
 public enum SwiftLMMetrics {
-  /// The process-wide snapshot sink. Read by the metrics and traces routes, the
-  /// broker merge, and the perf TUI tab. Always the shared instance, so direct
-  /// reads and swift-metrics emissions land in the same store.
+  /// The broker reads this process-wide store for metrics and traces.
   public static var sink: SnapshotSink { SnapshotSink.shared }
 
   private static let bootstrapLock = NSLock()

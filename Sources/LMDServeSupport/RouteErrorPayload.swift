@@ -11,7 +11,6 @@ import SwiftLMRuntime
 
 private let httpStatusBadRequest = 400
 private let httpStatusConflict = 409
-private let httpStatusInternalServerError = 500
 private let httpStatusTooManyRequests = 429
 private let httpStatusServiceUnavailable = 503
 
@@ -29,68 +28,6 @@ public struct RouteErrorPayload: Equatable, Sendable {
 
 private func servicePausedMessage(reason: String) -> String {
   "service paused to preserve battery (\(reason))"
-}
-
-public func chatRouteErrorPayload(
-  _ error: ModelRouter.RouteError,
-  modelDisplayName: String
-) -> RouteErrorPayload {
-  switch error {
-  case .insufficientHeadroom:
-    return RouteErrorPayload(
-      statusCode: httpStatusServiceUnavailable,
-      message: "not enough free memory to load \(modelDisplayName) while keeping the reserve",
-      type: "capacity_exceeded"
-    )
-  case .backendLaunchFailed:
-    return RouteErrorPayload(
-      statusCode: httpStatusServiceUnavailable,
-      message: "failed to launch model \(modelDisplayName)",
-      type: "launch_failed"
-    )
-  case .concurrencyLimitExceeded(_, let limit):
-    return RouteErrorPayload(
-      statusCode: httpStatusTooManyRequests,
-      message: "chat concurrency limit reached (\(limit))",
-      type: "capacity_exceeded"
-    )
-  case .loadConfigConflict:
-    return RouteErrorPayload(
-      statusCode: httpStatusConflict,
-      message: "model is busy with a different load configuration",
-      type: "load_config_conflict"
-    )
-  case .wrongKindForChat:
-    return RouteErrorPayload(
-      statusCode: httpStatusBadRequest,
-      message: "model is an embedding model; use POST /v1/embeddings",
-      type: "invalid_request_error"
-    )
-  case .wrongKindForEmbedding:
-    return RouteErrorPayload(
-      statusCode: httpStatusInternalServerError,
-      message: "router configuration error",
-      type: "internal_error"
-    )
-  case .powerPaused(let reason):
-    return RouteErrorPayload(
-      statusCode: httpStatusServiceUnavailable,
-      message: servicePausedMessage(reason: reason),
-      type: "service_paused"
-    )
-  case .modelYielding:
-    return RouteErrorPayload(
-      statusCode: httpStatusServiceUnavailable,
-      message: "model yielded memory to a higher-priority load; retry shortly",
-      type: "model_yielding"
-    )
-  case .queueDrained:
-    return RouteErrorPayload(
-      statusCode: httpStatusServiceUnavailable,
-      message: "model was unloaded while request was queued; retry shortly",
-      type: "model_unloaded"
-    )
-  }
 }
 
 public func embeddingRouteErrorPayload(_ error: ModelRouter.RouteError) -> RouteErrorPayload {
@@ -119,7 +56,7 @@ public func embeddingRouteErrorPayload(_ error: ModelRouter.RouteError) -> Route
       message: "embedding model is busy with a different load configuration",
       type: "load_config_conflict"
     )
-  case .wrongKindForChat:
+  case .wrongKindForVideo:
     return RouteErrorPayload(
       statusCode: httpStatusBadRequest,
       message: "model is an embedding model; use POST /v1/embeddings",
@@ -165,7 +102,7 @@ public func videoRouteErrorPayload(_ error: ModelRouter.RouteError) -> RouteErro
     .concurrencyLimitExceeded,
     .loadConfigConflict,
     .queueDrained,
-    .wrongKindForChat,
+    .wrongKindForVideo,
     .wrongKindForEmbedding,
     .modelYielding:
     return RouteErrorPayload(

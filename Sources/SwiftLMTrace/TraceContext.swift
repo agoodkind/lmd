@@ -10,14 +10,7 @@
 
 import Foundation
 
-/// Kind of backend a trace line is associated with.
-///
-/// This is intentionally distinct from `SwiftLMCore.ModelKind`. The
-/// trace plane distinguishes `video` from `chat` because video
-/// generation has its own request-phase shape, even though the router
-/// treats both as the same routing kind.
 public enum BackendKind: String, Sendable {
-  case chat
   case embedding
   case video
 }
