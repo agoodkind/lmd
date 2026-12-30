@@ -31,6 +31,7 @@ permissions:
 
 jobs:
   release:
+    name: Swift
     uses: agoodkind/swift-makefile/.github/workflows/_release.yml@main
     with:
       # This build compiles MLX and takes about 41 minutes on its own, and it now
