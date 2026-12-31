@@ -50,6 +50,9 @@ final class SmokeRunner {
     writeLine("health OK")
     try await assertModels()
     try await assertLoadedModels()
+    if let model = configuration.embeddingModel {
+      try await runEmbeddingAcceptance(model: model)
+    }
 
     if let videoSampleFile = configuration.videoSampleFile {
       try await runVideoAcceptance(videoSampleFile: videoSampleFile)
@@ -73,22 +76,11 @@ final class SmokeRunner {
       throw ToolError.failure("Smoke run requires a temporary configuration directory")
     }
     let configURL = temporaryDirectory.appendingPathComponent("config.toml")
-    var overrides: [BrokerConfigKey: String] = [
+    let overrides: [BrokerConfigKey: String] = [
       .host: configuration.host,
       .port: "\(configuration.port)",
       .disableXPC: "1",
-      .dataDir: temporaryDirectory.path,
-      .swiftlmBinary: "/usr/bin/true",
-      .macmonBinary: "",
     ]
-    // The broker validates the SwiftLM binary is executable at boot even though
-    // smoke never spawns chat, so honor a real one from the environment and
-    // otherwise fall back to the default (`/usr/bin/true`) that passes the check.
-    if let swiftLMBinary = ProcessInfo.processInfo.environment["LMD_SWIFTLM_BINARY"],
-      !swiftLMBinary.isEmpty, fileManager.isExecutableFile(atPath: swiftLMBinary)
-    {
-      overrides[.swiftlmBinary] = swiftLMBinary
-    }
     try LMDConfigFile.writeBrokerOverrides(overrides, to: configURL)
     process.arguments = ["--config", configURL.path]
     try process.run()
@@ -177,6 +169,33 @@ final class SmokeRunner {
       throw ToolError.failure("expected 0 GB, got \(loaded.allocatedGB)")
     }
     writeLine("loaded-models empty OK")
+  }
+
+  private func runEmbeddingAcceptance(model: String) async throws {
+    struct Embeddings: Decodable {
+      struct Row: Decodable {
+        let embedding: [Double]
+      }
+
+      let data: [Row]
+    }
+
+    let body = try jsonEncoder.encode(["model": model, "input": "Find the video processor"])
+    let response = try await request(
+      path: "v1/embeddings", timeout: configuration.videoTimeoutSeconds, method: "POST", body: body)
+    guard response.statusCode == httpStatusOK else {
+      throw ToolError.failure("Embedding request failed with HTTP \(response.statusCode).")
+    }
+    let output = try jsonDecoder.decode(Embeddings.self, from: response.data)
+    guard output.data.count == 1, let vector = output.data.first?.embedding, !vector.isEmpty else {
+      throw ToolError.failure("Expected one nonempty embedding.")
+    }
+    let tolerance = 0.001
+    let norm = sqrt(vector.reduce(0) { $0 + $1 * $1 })
+    guard abs(norm - 1) < tolerance else {
+      throw ToolError.failure("Expected a normalized embedding.")
+    }
+    writeLine("NV-Embed returned a normalized vector with \(vector.count) dimensions.")
   }
 
   private func runVideoAcceptance(videoSampleFile: URL) async throws {

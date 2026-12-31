@@ -51,7 +51,7 @@ extension DevTool {
   }
 
   private func releaseSigningTargets() -> [String] {
-    productBinaries + ["swiftlm/SwiftLM"]
+    productBinaries
   }
 
   func signingIdentityThroughSwiftMk(source: String, team: String?) throws -> String {

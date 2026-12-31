@@ -43,6 +43,8 @@
     <key>EnvironmentVariables</key>
     <dict>
         <!-- Isolation overrides: register and expect the test identities. -->
+        <key>LMD_MODEL_ROOTS_JSON</key>
+        <string>{{MODEL_ROOTS}}</string>
         <key>LMD_HOST_SERVICE</key>
         <string>{{HOST_SERVICE}}</string>
         <key>LMD_CONTROL_SERVICE</key>

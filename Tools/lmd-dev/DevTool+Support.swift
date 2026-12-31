@@ -290,17 +290,6 @@ extension DevTool {
     try fileManager.copyItem(at: source, to: destination)
   }
 
-  func stageCompatibilityLinks(in directory: URL) throws {
-    Output.debug("stageCompatibilityLinks directory=\(directory.path)")
-    for (linkName, destinationName) in compatibilityCommandLinks {
-      let linkPath = directory.appendingPathComponent(linkName)
-      try removeIfExists(linkPath)
-      try fileManager.createSymbolicLink(
-        atPath: linkPath.path, withDestinationPath: destinationName)
-      try writeLine("  linked \(linkName) -> \(destinationName)")
-    }
-  }
-
   func temporaryDirectory(prefix: String) throws -> URL {
     Output.debug("temporaryDirectory prefix=\(prefix)")
     let url = URL(fileURLWithPath: NSTemporaryDirectory())

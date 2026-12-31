@@ -38,13 +38,6 @@ The formula drops the plist template under
 copy it into place and run `launchctl bootstrap` manually. The
 `caveats` block in the formula spells this out.
 
-## Open issue: metallib
+## Build the Metal library
 
-The current `lmd.rb` runs `swift build -c release` only. That builds the
-binaries but does not compile `default.metallib`, so `lmd-serve`
-installed from this formula will crash on the first MLX inference call.
-The formula needs to either invoke `tuist` plus `xcodebuild` for the
-metallib half (matching `Tools/lmd-dev.swift install`) or ship a
-pre-built `mlx-swift_Cmlx.bundle` in the release tarball. Until that is
-resolved, `make install` from source is the supported path; see the
-top-level `README.md`.
+Install Xcode, Tuist and XcodeGen before building the formula. The release build stages the Metal library beside the broker and model host.

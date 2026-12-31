@@ -454,11 +454,11 @@ index 5f596a092cec113d176158d9e99b662d29a29847..9803fa96224cd12e829a2d038e5c7b0d
      }
 
  #endif
-diff --git a/Tests/MLXTests/ForkProtectionTests.swift b/Tests/MLXTests/ForkProtectionTests.swift
+diff --git a/Tests/MLXTests/LMD/ForkProtectionTests.swift b/Tests/MLXTests/LMD/ForkProtectionTests.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..d9f47378901933acad0d29695057a5e9220b2d10
 --- /dev/null
-+++ b/Tests/MLXTests/ForkProtectionTests.swift
++++ b/Tests/MLXTests/LMD/ForkProtectionTests.swift
 @@ -0,0 +1,81 @@
 +import Foundation
 +import MLX

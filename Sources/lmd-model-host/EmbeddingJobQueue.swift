@@ -19,14 +19,8 @@ actor EmbeddingJobQueue {
   private let maxConcurrent: Int
   private let laneEnabled: Bool
   private var running = 0
-
-  private struct Waiter {
-    let id: UUID
-    let continuation: CheckedContinuation<Bool, Never>
-  }
-
-  private var priorityWaiters: [Waiter] = []
-  private var normalWaiters: [Waiter] = []
+  private var priorityWaiters: [CheckedContinuation<Void, Never>] = []
+  private var normalWaiters: [CheckedContinuation<Void, Never>] = []
 
   init(maxConcurrent: Int, laneEnabled: Bool) {
     self.maxConcurrent = max(maxConcurrent, 1)
@@ -35,52 +29,25 @@ actor EmbeddingJobQueue {
 
   var waitingCount: Int { priorityWaiters.count + normalWaiters.count }
 
-  @discardableResult
-  func acquire(priority: Bool) async -> Bool {
-    guard !Task.isCancelled else { return false }
+  func acquire(priority: Bool) async {
     if running < maxConcurrent {
       running += 1
       publishDepth()
-      return true
+      return
     }
     let waitStarted = DispatchTime.now()
-    let id = UUID()
-    let priorityLane = priority && laneEnabled
-    let admitted: Bool = await withTaskCancellationHandler {
-      await withCheckedContinuation { continuation in
-        guard !Task.isCancelled else {
-          continuation.resume(returning: false)
-          return
-        }
-        let waiter = Waiter(id: id, continuation: continuation)
-        if priorityLane {
-          priorityWaiters.append(waiter)
-        } else {
-          normalWaiters.append(waiter)
-        }
-        publishDepth()
+    await withCheckedContinuation { continuation in
+      if priority && laneEnabled {
+        priorityWaiters.append(continuation)
+      } else {
+        normalWaiters.append(continuation)
       }
-    } onCancel: {
-      Task { await self.removeWaiter(id, priority: priorityLane) }
+      publishDepth()
     }
     let waitedSeconds =
       Double(DispatchTime.now().uptimeNanoseconds - waitStarted.uptimeNanoseconds)
       / Self.nanosecondsPerSecond
     SwiftLMMetrics.observeSeconds("lmd_embed_queue_wait_seconds", waitedSeconds)
-    return admitted
-  }
-
-  private func removeWaiter(_ id: UUID, priority: Bool) {
-    let waiter: Waiter
-    if priority {
-      guard let index = priorityWaiters.firstIndex(where: { $0.id == id }) else { return }
-      waiter = priorityWaiters.remove(at: index)
-    } else {
-      guard let index = normalWaiters.firstIndex(where: { $0.id == id }) else { return }
-      waiter = normalWaiters.remove(at: index)
-    }
-    publishDepth()
-    waiter.continuation.resume(returning: false)
   }
 
   func release() {
@@ -88,14 +55,14 @@ actor EmbeddingJobQueue {
       let next = priorityWaiters.removeFirst()
       publishDepth()
       // The resumed waiter inherits this slot, so `running` stays unchanged on handoff.
-      next.continuation.resume(returning: true)
+      next.resume()
       return
     }
     if !normalWaiters.isEmpty {
       let next = normalWaiters.removeFirst()
       publishDepth()
       // The resumed waiter inherits this slot, so `running` stays unchanged on handoff.
-      next.continuation.resume(returning: true)
+      next.resume()
       return
     }
     running = max(running - 1, 0)

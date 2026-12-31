@@ -10,7 +10,7 @@
 import Foundation
 
 // SwiftPM resolves Tools/Package.swift against the root LMD package, which
-// depends on the local patched packages under Products/Patched/SwiftLM. This
+// depends on the local patched packages under Products/Patched. This
 // script uses only the Swift standard toolchain so Make can prepare those local
 // packages before SwiftPM resolves the development tool package graph.
 #if canImport(CryptoKit)
@@ -46,8 +46,6 @@ struct Catalog: Decodable {
     let profiles: [Profile]
     let buildProfile: String?
     let buildPatch: Patch?
-    // The tree after running mlx-swift's kernel generator on the patched sources.
-    let generatedTree: String?
   }
 
   let sources: [Source]
@@ -207,106 +205,9 @@ func replay(
         "Incorrect source tree after \(patch.path). Expected \(patch.expectedTree), got \(tree)")
     }
   }
-  if let generatedTree = source.generatedTree {
-    #if os(macOS)
-      try generateKernels(in: directory, expectedTree: generatedTree)
-    #else
-      Output.info("dependency.generate_skipped platform=linux tree=\(generatedTree)")
-    #endif
-  }
   try files.createDirectory(at: output, withIntermediateDirectories: true)
   try run("git", ["checkout-index", "--all", "--prefix=\(output.path)/"], in: directory)
 }
-
-#if os(macOS)
-  /// Regenerate the kernel sources that mlx-swift commits for each MLX release.
-  /// This runs the same scripts as mlx-swift's tools/update-mlx.sh without its
-  /// CMake configuration, which downloads packages that the kernels do not use.
-  func generateKernels(in directory: URL, expectedTree: String) throws {
-    Output.info("dependency.generate target=mlx-generated")
-    try ensureMetalToolchain()
-    // The upstream scripts split paths at spaces, so generate outside Products.
-    let package = files.temporaryDirectory.appendingPathComponent("lmd-mlx-\(UUID().uuidString)")
-    try files.createDirectory(at: package, withIntermediateDirectories: false)
-    defer {
-      do {
-        try files.removeItem(at: package)
-      } catch {
-        Output.error("dependency.cleanup_failed path=\(package.path) error=\(error)")
-      }
-    }
-    try run("git", ["checkout-index", "--all", "--prefix=\(package.path)/"], in: directory)
-    let mlx = package.appendingPathComponent("Source/Cmlx/mlx")
-    let backend = mlx.appendingPathComponent("mlx/backend")
-    let generated = package.appendingPathComponent("Source/Cmlx/mlx-generated")
-    try files.removeItem(at: generated.appendingPathComponent("metal"))
-    for file in try files.contentsOfDirectory(at: generated, includingPropertiesForKeys: nil)
-    where file.pathExtension == "cpp" {
-      try files.removeItem(at: file)
-    }
-
-    // The Metal script omits SDK headers only when their path contains "Xcode.app".
-    // This link satisfies that check when Xcode has a versioned name.
-    let sdk = package.appendingPathComponent("Xcode.app")
-    let sdkPath = try run("xcrun", ["--sdk", "macosx", "--show-sdk-path"])
-    try files.createSymbolicLink(at: sdk, withDestinationURL: URL(fileURLWithPath: sdkPath))
-    let metal = backend.appendingPathComponent("metal")
-    let metalScript = metal.appendingPathComponent("make_compiled_preamble.sh").path
-    let list = try String(
-      contentsOf: metal.appendingPathComponent("CMakeLists.txt"), encoding: .utf8)
-    for match in list.matches(of: #/make_jit_source\(\s*([A-Za-z0-9_/]+)/#) {
-      try run(
-        "bash",
-        [
-          metalScript, generated.path, "cc", mlx.path, String(match.1), "-isysroot \(sdk.path)",
-        ])
-    }
-    try run(
-      "bash",
-      [
-        backend.appendingPathComponent("cpu/make_compiled_preamble.sh").path,
-        generated.appendingPathComponent("compiled_preamble.cpp").path, "c++", mlx.path, "TRUE",
-        "arm64",
-      ])
-    try run("bash", [package.appendingPathComponent("tools/fix-metal-includes.sh").path])
-
-    let paths = ["--force", "--all", "Source/Cmlx/mlx-generated"]
-    try run("git", ["--work-tree=\(package.path)", "add"] + paths, in: directory)
-    let tree = try run("git", ["write-tree"], in: directory)
-    guard tree == expectedTree else {
-      throw Failure(
-        "Incorrect source tree after generating kernels. Expected \(expectedTree), got \(tree)")
-    }
-  }
-
-  /// Xcode distributes Metal Toolchain as a separate component.
-  func ensureMetalToolchain() throws {
-    do {
-      try run("xcrun", ["metal", "--version"])
-    } catch {
-      Output.error("dependency.metal_toolchain_missing error=\(error)")
-      try downloadMetalToolchain()
-    }
-  }
-
-  /// Apple's download catalog sometimes fails to answer. Wait and try again after each delay.
-  func downloadMetalToolchain() throws {
-    let firstDelay: TimeInterval = 15
-    let secondDelay: TimeInterval = 60
-    let swiftMK = ProcessInfo.processInfo.environment["SWIFT_MK_BIN"] ?? "swift-mk"
-    let arguments = ["toolchain", "download-component", "MetalToolchain"]
-    for delay in [firstDelay, secondDelay] {
-      do {
-        try run(swiftMK, arguments)
-        return
-      } catch {
-        Output.error("dependency.metal_toolchain_retry seconds=\(delay) error=\(error)")
-        _ = DispatchSemaphore(value: 0).wait(timeout: .now() + delay)
-      }
-    }
-    try run(swiftMK, arguments)
-  }
-#endif
 
 func selectedPatches(for source: Catalog.Source) throws -> [Catalog.Patch] {
   var selected = source.patches
@@ -328,13 +229,13 @@ func prepare() throws {
   let decoder = JSONDecoder()
   decoder.keyDecodingStrategy = .convertFromSnakeCase
   let catalog = try decoder.decode(Catalog.self, from: Data(contentsOf: manifest))
-  let paths = ["SwiftLM/mlx-swift", "SwiftLM/mlx-swift-lm", "SwiftLM"]
+  let paths = ["mlx-swift", "mlx-swift-lm"]
   let packages = [
-    "ml-explore/mlx-swift", "ml-explore/mlx-swift-lm", "SharpAI/SwiftLM",
+    "ml-explore/mlx-swift", "ml-explore/mlx-swift-lm",
   ]
   let sources = catalog.sources
   guard sources.map(\.upstreamRepository) == packages else {
-    throw Failure("Expected mlx-swift, mlx-swift-lm and SwiftLM in the catalog.")
+    throw Failure("Expected mlx-swift and mlx-swift-lm in the catalog.")
   }
   let series = try sources.map(selectedPatches)
   let key =

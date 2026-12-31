@@ -79,8 +79,8 @@ final class NVEmbeddingQuantizationTests: XCTestCase {
       .to(throwError(NVEmbeddingQuantizationError.invalidBits(wrongBits)))
   }
 
-  func testQuantizationFilterSelectsOnlyLinearLayers() throws {
-    try withMLXMetallib {
+  func testConversionQuantizesOnlyLinearLayers() throws {
+    for mode in [QuantizationMode.affine, .mxfp8] {
       let model = TestNVQuantizationTree()
       let selectedPaths = model.leafModules().flattened().compactMap { path, module in
         if NVEmbeddingQuantization.shouldQuantize(path: path, module: module) {
@@ -93,11 +93,13 @@ final class NVEmbeddingQuantizationTests: XCTestCase {
         to: model,
         groupSize: expectedGroupSize,
         bits: expectedBits,
-        mode: .mxfp8
+        mode: mode
       )
 
       expect(Set(selectedPaths)) == Set(["projection"])
-      expect(model.projection is QuantizedLinear) == true
+      let projection = try XCTUnwrap(model.projection as? QuantizedLinear)
+      expect(projection.mode) == mode
+      expect(projection.bits) == expectedBits
       expect(model.embedding is QuantizedEmbedding) == false
       expect(model.normalization is Quantized) == false
     }
@@ -124,37 +126,6 @@ final class NVEmbeddingQuantizationTests: XCTestCase {
     return try JSONDecoder().decode(NVMistralBiDirectionalConfiguration.self, from: data)
   }
 
-  private func withMLXMetallib(_ body: () throws -> Void) throws {
-    let originalPath = FileManager.default.currentDirectoryPath
-    let metallibDirectory = try repoRoot()
-      .appendingPathComponent("Products", isDirectory: true)
-      .appendingPathComponent("Build", isDirectory: true)
-      .appendingPathComponent("Debug", isDirectory: true)
-    let metallibPath = metallibDirectory.appendingPathComponent("default.metallib").path
-    guard FileManager.default.fileExists(atPath: metallibPath) else {
-      throw XCTSkip("MLX default.metallib not found at \(metallibPath); run make build first")
-    }
-    guard FileManager.default.changeCurrentDirectoryPath(metallibDirectory.path) else {
-      throw XCTSkip("could not switch to MLX metallib directory \(metallibDirectory.path)")
-    }
-    defer {
-      FileManager.default.changeCurrentDirectoryPath(originalPath)
-    }
-    try body()
-  }
-
-  private func repoRoot() throws -> URL {
-    var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    while directory.path != "/" {
-      if FileManager.default.fileExists(
-        atPath: directory.appendingPathComponent("Package.swift").path
-      ) {
-        return directory
-      }
-      directory = directory.deletingLastPathComponent()
-    }
-    throw XCTSkip("could not locate Package.swift above \(#filePath)")
-  }
 }
 
 // MARK: - TestNVQuantizationTree

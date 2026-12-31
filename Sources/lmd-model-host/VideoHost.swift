@@ -40,7 +40,7 @@ actor VideoHost {
       id: modelPath,
       displayName: (modelPath as NSString).lastPathComponent,
       path: modelPath,
-      kind: .chat,
+      kind: .video,
       capabilities: ModelCapabilities(
         text: true, vision: true, video: true, videoSamplingFPS: videoSamplingFPS)
     )

@@ -7,12 +7,6 @@
       launchctl bootout gui/$(id -u)/io.goodkind.lmd.serve
     Restart to pick up a new binary:
       launchctl kickstart -k gui/$(id -u)/io.goodkind.lmd.serve
-
-    lmd-serve is the single daemon that owns:
-      - OpenAI-compatible broker at the address from config.toml
-      - Sensor sampling in the configured data directory
-      - Fan control is disabled during the current moratorium; macOS owns fans
-    This replaces the former swiftlmd + swiftmon pair.
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -26,7 +20,7 @@
     </array>
 
     <!--
-        Mach service for first-party Swift clients (lmd CLI, lmd-tui).
+        The CLI uses this Mach service to control the broker.
         launchd demand-launches the daemon when a client opens an
         XPCSession to this name. The daemon stays up under KeepAlive.
         Bumping this string is a breaking change; SwiftLMControl pins

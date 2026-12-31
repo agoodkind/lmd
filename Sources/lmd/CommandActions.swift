@@ -13,8 +13,6 @@
 import AppLogger
 import ArgumentParser
 import Foundation
-import LMDBenchTool
-import LMDServeSupport
 import SwiftLMControl
 import SwiftLMCore
 import SwiftLMRuntime
@@ -33,6 +31,7 @@ private let spawnFailureExitCode: Int32 = 126
 // MARK: - Display constants
 
 private let embeddingPreviewElementCount = 8
+private let pullSlugComponentCount = 2
 private let bytesPerGigabyte = 1_073_741_824.0
 private let catalogNameColumnCap = 45
 private let catalogSlugColumnCap = 50
@@ -67,17 +66,6 @@ private func openBroker() throws -> BrokerClient {
 }
 
 // MARK: - Status
-
-private func reportMemory(_ model: LoadedSnapshot.LoadedModel) {
-  guard let memory = model.memory else { return }
-  var line = "    rss_bytes=\(memory.rssBytes) mlx_active_bytes=\(memory.gpuActiveBytes)"
-  line += " mlx_cache_bytes=\(memory.gpuCacheBytes)"
-  if let allocator = memory.allocator {
-    line += " mlx_peak_bytes=\(allocator.peakBytes) mlx_limit_bytes=\(allocator.limitBytes)"
-    if let load = allocator.loadPeakBytes { line += " mlx_load_peak_bytes=\(load)" }
-  }
-  say(line)
-}
 
 func statusCommand() throws {
   let client = try openBroker()
@@ -119,7 +107,6 @@ func statusCommand() throws {
           ttlText
         )
       )
-      reportMemory(model)
     }
   case .failure(let error):
     log.error("status.failed err=\(String(describing: error), privacy: .public)")
@@ -143,24 +130,6 @@ func loadCommand(request: ModelLoadRequest) throws {
     say("instance_id: \(response.instanceID)")
     if let canLoad = response.canLoad {
       say("can_load: \(canLoad)")
-    }
-    if let reserved = response.reservationBytes { say("reservation_bytes: \(reserved)") }
-    if let estimate = response.memoryEstimate {
-      if let padding = estimate.allocatorPaddingBytes { say("allocator_padding_bytes: \(padding)") }
-      say("cache_bytes: \(estimate.cacheBytes)")
-      say("draft_cache_bytes: \(estimate.draftCacheBytes)")
-      if let snapshots = estimate.promptSnapshotBytes { say("prompt_snapshot_bytes: \(snapshots)") }
-      if let history = estimate.historySnapshotBytes { say("history_snapshot_bytes: \(history)") }
-      say("prefill_bytes: \(estimate.prefillBytes)")
-      say("decode_bytes: \(estimate.decodeBytes)")
-      say("total_bytes: \(estimate.totalBytes)")
-      say("lower_bound: \(estimate.isLowerBound)")
-    } else if request.estimateOnly {
-      say("estimate_scope: weights only")
-    }
-    if let config = response.loadConfig {
-      let data = try JSONEncoder().encode(config)
-      try FileHandle.standardOutput.write(contentsOf: data + Data("\n".utf8))
     }
     if let estimated = response.estimatedTotalMemoryGB {
       say("estimated_total_memory_gb: \(String(format: "%.1f", estimated))")
@@ -225,12 +194,22 @@ func embedCommand(modelId: String, text: String) throws {
 
 // MARK: - Pull
 
-func pullCommand(slug: String, selection: HubSelection) throws {
+func pullCommand(slug: String) throws {
+  let parts = slug.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: true)
+  guard parts.count == pullSlugComponentCount else {
+    sayErr("lmd pull: slug must be `<namespace>/<name>` (got `\(slug)`)")
+    log.error("pull.bad_slug slug=\(slug, privacy: .public)")
+    throw ExitCode(badInputExitCode)
+  }
+  let localDirectory = "\(NSHomeDirectory())/.lmstudio/models/\(slug)"
+  log.notice("pull.started slug=\(slug, privacy: .public) dest=\(localDirectory, privacy: .public)")
+  say("downloading \(slug) -> \(localDirectory)")
+
   let client = try openBroker()
   defer { client.close() }
   let result = runBlocking {
     var destination: String?
-    for try await event in client.pull(slug: slug, selection: selection) {
+    for try await event in client.pull(slug: slug) {
       switch event {
       case let .started(eventSlug, eventDestination):
         destination = eventDestination
@@ -257,24 +236,20 @@ func pullCommand(slug: String, selection: HubSelection) throws {
     log.error(
       "pull.failed slug=\(slug, privacy: .public) err=\(String(describing: error), privacy: .public)"
     )
-    if let failure = error as? BrokerError { throw ValidationError(failure.message) }
-    throw error
+    sayErr("lmd pull: \(error)")
+    throw ExitCode.failure
   }
 }
 
 // MARK: - Remove
 
 func rmCommand(modelId: String) throws {
-  let catalog = ModelCatalog(roots: ModelCatalog.defaultRoots)
-  let index = ModelCatalog.Index(catalog: catalog)
-  guard let descriptor = index.find(id: modelId) else {
-    sayErr("lmd rm: no model matching `\(modelId)`. try `lmd ls`.")
-    throw ExitCode.failure
+  let catalog = try ModelCatalog(roots: ModelCatalog.defaultRoots())
+  let match = catalog.allModels().first { descriptor in
+    descriptor.id == modelId || descriptor.slug == modelId || descriptor.displayName == modelId
   }
-  if descriptor.path.lowercased().hasSuffix(".gguf"),
-    catalog.ggufVariants().contains(where: { $0.firstPath == descriptor.path && $0.partCount > 1 })
-  {
-    sayErr("lmd rm: remove all shards of this GGUF together. The first file is \(descriptor.path).")
+  guard let descriptor = match else {
+    sayErr("lmd rm: no model matching `\(modelId)`. try `lmd ls`.")
     throw ExitCode.failure
   }
   let sizeGB = Double(descriptor.sizeBytes) / bytesPerGigabyte
@@ -300,108 +275,16 @@ func rmCommand(modelId: String) throws {
   }
 }
 
-// MARK: - Bench
-
-private func benchmarkConfiguration(_ configPath: String) throws -> BenchConfig {
-  let useToml = configPath.hasSuffix(".toml") || configPath.hasSuffix(".tml")
-  do {
-    if useToml {
-      return try loadBenchConfig(fromTOML: configPath)
-    }
-    return try loadBenchConfig(fromJSON: configPath)
-  } catch {
-    log.error(
-      "bench.config_load_failed path=\(configPath, privacy: .public) err=\(String(describing: error), privacy: .public)"
-    )
-    sayErr("lmd bench run: failed to load config: \(error)")
-    throw ExitCode(badInputExitCode)
-  }
-}
-
-func runBenchFromConfig(
-  configPath: String,
-  port: UInt16?,
-  reference: BrokerBenchBackend.ReferenceEngine?,
-  measureDevice: Bool
-) async throws {
-  let input = try benchmarkConfiguration(configPath)
-  if measureDevice, !input.repeatedTrialsEnabled {
-    throw ValidationError("Set measured_batches or sustained_seconds for device measurements.")
-  }
-  let backend: BrokerBenchBackend
-  let config: BenchConfig
-  if let reference {
-    guard let port else { throw ValidationError("Specify --port for a reference engine.") }
-    backend = try await BrokerBenchBackend(reference: reference, port: port)
-    config = reference.configuration(for: input)
-  } else {
-    let broker = try loadBrokerConfig(from: LMDConfigFile.read())
-    backend = BrokerBenchBackend(
-      brokerHost: broker.host, brokerPort: port.map(Int.init) ?? broker.port)
-    config = input
-  }
-  let report: BenchEventHandler = { event in
-    switch event {
-    case .runStarted(let total):
-      let server = reference?.rawValue ?? "the broker"
-      say("running \(total) cells against \(server) (HTTP /v1/* surface)")
-      log.notice("bench.run_started total=\(total, privacy: .public)")
-    case let .modelStarting(model, pending):
-      say("  ▶ \(model.id) pending=\(pending) parallelism=\(config.parallelismPerModel)")
-    case .cellStarted(let cell):
-      say("    \(cell.promptFilename) [\(cell.variant.name)] started")
-    case .cellFinished, .modelFinished:
-      break
-    case let .cellFailed(cell, error):
-      say(" ✗ \(cell.promptFilename) [\(cell.variant.name)]: \(error)")
-    case let .runFinished(done, failed):
-      say("done. completed=\(done) failed=\(failed)")
-      log.notice(
-        "bench.run_finished completed=\(done, privacy: .public) failed=\(failed, privacy: .public)"
-      )
-    }
-  }
-  let orchestrator = BenchOrchestrator(config: config, backend: backend, events: report)
-  if measureDevice { orchestrator.trialObserver = BenchDeviceObserver() }
-  orchestrator.trialFinished = { _, summary, directory in
-    say("\(summary) \(directory.path)")
-  }
-  orchestrator.measurements = { measurement in
-    switch measurement {
-    case let .cellFinished(cell, metrics, bytes):
-      let result = LMDBenchRunCommand.summary(cell: cell, metrics: metrics, bytes: bytes)
-      say("    \(cell.promptFilename)\(result)")
-    case let .modelFinished(model, metrics):
-      say("  \(model.id) \(metrics)")
-    }
-  }
-  let result = await orchestrator.run()
-  if result.failed > 0 {
-    throw ExitCode.failure
-  }
-}
-
 // MARK: - Catalog listing
 
-func listCatalog() {
-  let catalog = ModelCatalog(roots: ModelCatalog.defaultRoots)
-  let models = catalog.allModels()
-  let available = Set(models.map(\.path))
-  let variants = catalog.ggufVariants().filter { !available.contains($0.firstPath) }
-  if !models.isEmpty {
-    listModels(models)
-  } else if variants.isEmpty {
-    say("lmd did not find models under \(catalog.roots.joined(separator: ", ")).")
+func listCatalog() throws {
+  let catalog = try ModelCatalog(roots: ModelCatalog.defaultRoots())
+  let models = catalog.allModels().filter { $0.sizeBytes > 0 }
+  if models.isEmpty {
+    say("no models found under \(catalog.roots.joined(separator: ", "))")
+    return
   }
-  guard !variants.isEmpty else { return }
-  say("lmd cannot run these GGUF models.")
-  for variant in variants {
-    let suffix = variant.partCount > 1 ? " (\(variant.partCount) parts)" : ""
-    say("  \(variant.firstPath)\(suffix)")
-  }
-}
 
-private func listModels(_ models: [ModelDescriptor]) {
   func padRight(_ string: String, _ width: Int) -> String {
     if string.count >= width {
       return String(string.prefix(width - 1)) + " "
@@ -441,7 +324,7 @@ private func listModels(_ models: [ModelDescriptor]) {
 
 // MARK: - Serve passthrough
 
-func resolveSiblingBinary(_ name: String) throws -> URL {
+private func resolveSiblingBinary(_ name: String) throws -> URL {
   if let executableURL = Bundle.main.executableURL?.resolvingSymlinksInPath() {
     return executableURL.deletingLastPathComponent().appendingPathComponent(name)
   }

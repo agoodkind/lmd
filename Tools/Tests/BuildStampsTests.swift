@@ -41,57 +41,6 @@ final class BuildStampsTests: XCTestCase {
     return root
   }
 
-  func testSilentBuildAcceptsUnchangedProductsAndRejectsAReplacedLicense() throws {
-    let tool = try DevTool()
-    let root = try workspace(tool)
-    try FileManager.default.createDirectory(
-      at: root.appending(path: "swiftlm"), withIntermediateDirectories: true)
-    let license = "swiftlm/LICENSE.ggml"
-    let products = productBinaries + ["default.metallib", "swiftlm/SwiftLM", license]
-    for name in products {
-      try Data([1]).write(to: root.appending(path: name))
-    }
-
-    let count = try tool.verifyBuildReuse(in: root) { "" }
-    expect(count) == products.count
-    expect(
-      try tool.verifyBuildReuse(in: root) {
-        try Data([2]).write(to: root.appending(path: license))
-        return ""
-      }
-    ).to(throwError())
-  }
-
-  func testSwiftLMRebuildsAfterChangesToLinkedSources() throws {
-    let tool = try DevTool()
-    let root = try workspace(tool)
-    let directories = [
-      "Packages/LMDModels/Sources", "Packages/LMDGGUF/Sources", "Packages/LMDWeights/Sources",
-      "Packages/Inference", "Sources/AppLogger",
-    ]
-    var files = try directories.map { path in
-      let directory = root.appendingPathComponent(path)
-      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-      let file = directory.appendingPathComponent("Model.swift")
-      try Data([1]).write(to: file)
-      return file
-    }
-    for name in ["LMDModels", "LMDGGUF", "LMDWeights"] {
-      let manifest = root.appendingPathComponent("Packages/\(name)/Package.swift")
-      try Data([1]).write(to: manifest)
-      files.append(manifest)
-    }
-
-    func stamp() throws -> String {
-      try tool.swiftLMArtifactStamp(root: root, dependencies: "deps", shader: "metal")
-    }
-    for file in files {
-      let previous = try stamp()
-      try Data([2]).write(to: file)
-      expect(try stamp()) != previous
-    }
-  }
-
   func testOnlyMLXSwiftAndPreparationChangeMetalDependencyIdentity() throws {
     let tool = try DevTool()
     let root = try workspace(tool)
@@ -109,7 +58,6 @@ final class BuildStampsTests: XCTestCase {
       revision: String = "a",
       nested: String = "b",
       local: UInt8 = 2,
-      server: String = "c",
       language: String = "d"
     ) throws -> String {
       let checksum = try write("patches/" + patch, Data([local]))
@@ -122,9 +70,7 @@ final class BuildStampsTests: XCTestCase {
              "upstream_commit":"\(nested)","archive_sha256":"base"}],
            "build_patch":{"path":"\(patch)","sha256":"\(checksum)","expected_tree":"tree"}},
           {"upstream_repository":"ml-explore/mlx-swift-lm","upstream_commit":"\(language)",
-           "archive_sha256":"lm","archive_gitlinks":{},"patches":[],"profiles":[]},
-          {"upstream_repository":"SharpAI/SwiftLM","upstream_commit":"\(server)",
-           "archive_sha256":"server","archive_gitlinks":{},"patches":[],"profiles":[]}
+           "archive_sha256":"lm","archive_gitlinks":{},"patches":[],"profiles":[]}
         ]}
         """.utf8)
       let manifest = try write("patches/manifest.json", data)
@@ -132,14 +78,9 @@ final class BuildStampsTests: XCTestCase {
     }
     let first = try inputs()
     let shader = try tool.metalDependencyStamp(root: root, prepared: first)
-    let binary = try tool.swiftLMArtifactStamp(dependencies: first, shader: shader)
-    for (server, language) in [("next", "d"), ("c", "next")] {
-      let next = try inputs(server: server, language: language)
-      let updated = try tool.metalDependencyStamp(root: root, prepared: next)
-      expect(updated) == shader
-      expect(try tool.swiftLMArtifactStamp(dependencies: next, shader: updated)) != binary
-      expect(try tool.metalDependencyStamp(root: root, prepared: first)).to(throwError())
-    }
+    let next = try inputs(language: "next")
+    expect(try tool.metalDependencyStamp(root: root, prepared: next)) == shader
+    expect(try tool.metalDependencyStamp(root: root, prepared: first)).to(throwError())
     expect(try tool.metalDependencyStamp(root: root, prepared: inputs(revision: "e"))) != shader
     expect(try tool.metalDependencyStamp(root: root, prepared: inputs(nested: "f"))) != shader
     let changed = try inputs(local: 7)
@@ -149,34 +90,6 @@ final class BuildStampsTests: XCTestCase {
     let current = try inputs()
     _ = try write(script, Data([9]))
     expect(try tool.metalDependencyStamp(root: root, prepared: current)).to(throwError())
-  }
-
-  func testSwiftLMMetalCacheChecksIdentityAndContents() throws {
-    let tool = try DevTool()
-    let cache = try workspace(tool)
-    let release = try workspace(tool)
-    let output = release.appendingPathComponent("default.metallib")
-    let data = Data([1, 2, 3])
-    try data.write(to: output)
-    func stamp(
-      compiler: String = "metal", cmake: String = "sdk=26B118", flags: [String] = ["-DJIT=OFF"]
-    ) -> String {
-      tool.swiftLMShaderIdentity(
-        source: "mlx", kernels: "kernels", compiler: compiler, cmake: cmake, flags: flags)
-    }
-    let key = stamp()
-    try tool.saveSwiftLMMetal(at: output, stamp: key, into: cache)
-    try FileManager.default.removeItem(at: output)
-    for updated in [stamp(compiler: "next"), stamp(cmake: "sdk=next"), stamp(flags: ["-DJIT=ON"])] {
-      expect(try tool.restoreSwiftLMMetal(stamp: updated, from: cache, into: release)) == false
-    }
-    expect(try tool.restoreSwiftLMMetal(stamp: key, from: cache, into: release)) == true
-    expect(try Data(contentsOf: output)) == data
-    let cached = cache.appendingPathComponent("default.metallib")
-    try Data([3, 2, 1]).write(to: cached)
-    expect(try tool.restoreSwiftLMMetal(stamp: key, from: cache, into: release)) == false
-    try FileManager.default.removeItem(at: cached)
-    expect(try tool.restoreSwiftLMMetal(stamp: key, from: cache, into: release)) == false
   }
 
   func testMetalVersionIdentifiesCompilerAcrossInstallations() {

@@ -19,35 +19,15 @@ let repoRootURL = URL(fileURLWithPath: #filePath)
   .deletingLastPathComponent()
 let repoRootPackageName = repoRootURL.lastPathComponent
 
-var products: [Product] = [
-  .executable(name: "lmd-maintenance", targets: ["lmd-maintenance"])
-]
+var products: [Product] = []
 var dependencies: [Package.Dependency] = [
-  .package(url: "https://github.com/Quick/Nimble.git", exact: "14.0.0"),
-  .package(url: "https://github.com/apple/swift-crypto.git", exact: "4.5.2"),
+  .package(url: "https://github.com/Quick/Nimble.git", exact: "14.0.0")
 ]
 var targets: [Target] = [
   .target(
     name: "LMDToolSupport",
     path: "LMDToolSupport"
-  ),
-  .executableTarget(
-    name: "lmd-maintenance",
-    dependencies: [
-      "LMDToolSupport",
-      .product(name: "Crypto", package: "swift-crypto", condition: .when(platforms: [.linux])),
-    ],
-    path: "lmd-maintenance"
-  ),
-  .testTarget(
-    name: "LMDMaintenanceTests",
-    dependencies: [
-      "lmd-maintenance",
-      "LMDToolSupport",
-      .product(name: "Nimble", package: "Nimble"),
-    ],
-    path: "MaintenanceTests"
-  ),
+  )
 ]
 
 #if os(macOS)

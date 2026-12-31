@@ -23,9 +23,8 @@ private let log = AppLogger.logger(category: "EmbeddingHost")
 
 /// In-process embedding serving for `lmd-model-host`. Holds the loaded backend
 /// and turns a `BackendRequest` into the broker-facing frame sequence.
-actor EmbeddingHost: ChatRequestHost {
+actor EmbeddingHost {
   private let modelPath: String
-  private let admittedContextLength: Int?
   let tuning: EmbeddingRuntimeTuning
   private let queue: EmbeddingJobQueue
   private var backend: EmbeddingBackendProtocol?
@@ -33,22 +32,13 @@ actor EmbeddingHost: ChatRequestHost {
   // MLX GPU call (model launch and each forward) must run on one fixed OS
   // thread or the second request faults with "no Stream(gpu, 0) in current
   // thread". This executor pins all embedding GPU work to that one thread.
-  private let gpuThread: (any TaskExecutor)?
+  private let gpuThread = GPUThread()
 
-  init(
-    modelPath: String,
-    tuning: EmbeddingRuntimeTuning = .fallback,
-    admittedContextLength: Int? = nil,
-    backend: EmbeddingBackendProtocol? = nil,
-    gpuThread: (any TaskExecutor)? = GPUThread()
-  ) {
-    self.gpuThread = gpuThread
-    self.backend = backend
+  init(modelPath: String, tuning: EmbeddingRuntimeTuning = .fallback) {
     self.modelPath = modelPath
-    self.admittedContextLength = admittedContextLength
     self.tuning = tuning
     self.queue = EmbeddingJobQueue(
-      maxConcurrent: admittedContextLength == nil ? tuning.maxConcurrentForwards : 1,
+      maxConcurrent: tuning.maxConcurrentForwards,
       laneEnabled: tuning.priorityLaneEnabled
     )
   }
@@ -65,8 +55,7 @@ actor EmbeddingHost: ChatRequestHost {
     )
     let backend = try EmbeddingBackendFactory.makeBackend(
       descriptor: descriptor,
-      tuning: self.tuning,
-      admittedContextLength: admittedContextLength
+      tuning: self.tuning
     )
     try await withTaskExecutorPreference(gpuThread) {
       try await backend.launch()
@@ -96,11 +85,6 @@ actor EmbeddingHost: ChatRequestHost {
     backend?.applyPowerThrottle(mapped)
   }
 
-  func serve(_ request: BackendRequest, send: @escaping @Sendable (BackendFrame) -> Void) async {
-    let response = await frames(for: request)
-    response.forEach(send)
-  }
-
   /// Run one embedding request and return the frames to send back, in order.
   /// Decoding, the forward pass, and encoding all happen here; any thrown error
   /// is mapped to a single `failed` frame by the caller.
@@ -111,58 +95,41 @@ actor EmbeddingHost: ChatRequestHost {
       modelKind: "embedding",
       requestID: request.requestID
     ) {
-      if request.endpointPath == OpenAIRerankRequest.path {
-        return await rerankFrames(for: request)
-      }
-      return await framesInSpan(for: request)
-    }
-  }
-
-  private func rerankFrames(for request: BackendRequest) async -> [BackendFrame] {
-    let requestID = request.requestID
-    guard let reranker = backend as? MLXEmbeddingBackend else {
-      return [.failed(requestID: requestID, message: "ColQwen2.5 model has not loaded.")]
-    }
-    return await withTaskExecutorPreference(gpuThread) {
-      await ColQwenRerankResponse.frames(request, using: reranker)
+      await framesInSpan(for: request)
     }
   }
 
   private func framesInSpan(for request: BackendRequest) async -> [BackendFrame] {
     let requestStartedAt = Date()
     let requestStartedNanoseconds = DispatchTime.now().uptimeNanoseconds
-    func record(_ outcome: String, _ attributes: [String: String]) {
+    guard let backend else {
       recordRequestSpan(
         request: request,
         startedAt: requestStartedAt,
         startedNanoseconds: requestStartedNanoseconds,
-        outcome: outcome,
-        attributes: attributes)
-    }
-    func cancelled() -> [BackendFrame] {
-      record("cancelled", [:])
-      return [.failed(requestID: request.requestID, message: "Embedding request canceled.")]
-    }
-    if Task.isCancelled { return cancelled() }
-    guard let backend else {
-      record("failed", ["error": "embedding model not loaded"])
+        outcome: "failed",
+        attributes: ["error": "embedding model not loaded"]
+      )
       return [.failed(requestID: request.requestID, message: "embedding model not loaded")]
     }
-    let inputs: [OpenAIEmbeddingRequest.Item]
+    let inputs: [String]
     do {
-      inputs = try JSONDecoder().decode(OpenAIEmbeddingRequest.self, from: request.openAIBody).items
+      inputs = try OpenAIEmbeddingsInput.parse(request.openAIBody)
     } catch {
-      record("failed", ["error": "bad embeddings input: \(error)"])
+      recordRequestSpan(
+        request: request,
+        startedAt: requestStartedAt,
+        startedNanoseconds: requestStartedNanoseconds,
+        outcome: "failed",
+        attributes: ["error": "bad embeddings input: \(error)"]
+      )
       return [.failed(requestID: request.requestID, message: "bad embeddings input: \(error)")]
     }
-    let tokenCounts = inputs.map { item in
-      item.hasMedia ? max(1, tuning.sliceMaxTokens) : backend.countTokens(inputs: [item.text ?? ""])
-    }
+    let tokenCounts = inputs.map { backend.countTokens(inputs: [$0]) }
     let realTokens = tokenCounts.reduce(0, +)
     let priority =
       inputs.count <= tuning.priorityMaxInputs || realTokens < tuning.priorityMaxTokens
     let result: EmbeddingForwardResult
-    let frame: BackendFrame
     do {
       result = try await embedInSlices(
         backend: backend,
@@ -171,33 +138,21 @@ actor EmbeddingHost: ChatRequestHost {
         priority: priority,
         requestID: request.requestID
       )
-      frame = try result.output.frame(requestID: request.requestID)
-    } catch is CancellationError {
-      return cancelled()
-    } catch MatrixBlobError.payloadTooLarge {
-      let message = "Reduce the number or length of ColQwen2.5 items in the request."
-      record("rejected", ["error": message])
-      return [
-        .failed(requestID: request.requestID, message: EmbeddingErrorEnvelope.invalidInput(message))
-      ]
-    } catch let failure as EmbeddingMediaError {
-      record("rejected", ["error": failure.description])
-      return [
-        .failed(
-          requestID: request.requestID,
-          message: EmbeddingErrorEnvelope.invalidInput(failure.description))
-      ]
     } catch let tooLong as EmbeddingInputTooLong {
       // Over-length input is a client error, not a server failure. Carry the
       // shared code so the broker returns an OpenAI-style 400 instead of a 503.
-      record(
-        "rejected",
-        [
+      recordRequestSpan(
+        request: request,
+        startedAt: requestStartedAt,
+        startedNanoseconds: requestStartedNanoseconds,
+        outcome: "rejected",
+        attributes: [
           "error": EmbeddingErrorEnvelope.contextLengthCode,
           "input_index": "\(tooLong.index)",
           "token_count": "\(tooLong.tokenCount)",
           "limit": "\(tooLong.limit)",
-        ])
+        ]
+      )
       return [
         .failed(
           requestID: request.requestID,
@@ -209,21 +164,34 @@ actor EmbeddingHost: ChatRequestHost {
         )
       ]
     } catch {
-      if Task.isCancelled { return cancelled() }
-      record("failed", ["error": "embed failed: \(error)", "input_count": "\(inputs.count)"])
+      recordRequestSpan(
+        request: request,
+        startedAt: requestStartedAt,
+        startedNanoseconds: requestStartedNanoseconds,
+        outcome: "failed",
+        attributes: [
+          "error": "embed failed: \(error)",
+          "input_count": "\(inputs.count)",
+        ]
+      )
       return [.failed(requestID: request.requestID, message: "embed failed: \(error)")]
     }
-    if Task.isCancelled { return cancelled() }
-    record(
-      "completed",
-      [
+    let (dims, payload) = VectorBlob.encode(result.rows)
+    recordRequestSpan(
+      request: request,
+      startedAt: requestStartedAt,
+      startedNanoseconds: requestStartedNanoseconds,
+      outcome: "completed",
+      attributes: [
+        "dims": "\(dims)",
         "input_count": "\(inputs.count)",
-        "vector_count": "\(result.output.vectorCount)",
-      ])
+        "vector_count": "\(result.rows.count)",
+      ]
+    )
     // The forward pass already tokenized the inputs, so report the real token
     // count it returned. Embeddings have no completion tokens.
     return [
-      frame,
+      .vectors(requestID: request.requestID, dims: dims, payload: payload),
       .usage(requestID: request.requestID, promptTokens: result.realTokens, completionTokens: 0),
       .done(requestID: request.requestID),
     ]
@@ -235,7 +203,7 @@ actor EmbeddingHost: ChatRequestHost {
   /// next slice, because all forwards run on one GPU thread.
   private func embedInSlices(
     backend: EmbeddingBackendProtocol,
-    inputs: [OpenAIEmbeddingRequest.Item],
+    inputs: [String],
     tokenCounts: [Int],
     priority: Bool,
     requestID: UUID
@@ -246,23 +214,17 @@ actor EmbeddingHost: ChatRequestHost {
     } else {
       ranges = EmbeddingSlicePlan.ranges(tokenCounts: tokenCounts, maxTokens: tuning.sliceMaxTokens)
     }
-    var output = EmbeddingSlices()
+    var rows: [[Float]] = []
+    rows.reserveCapacity(inputs.count)
     var realTokens = 0
     for range in ranges {
       let slice = Array(inputs[range])
-      guard await queue.acquire(priority: priority) else { throw CancellationError() }
+      await queue.acquire(priority: priority)
       let result: EmbeddingForwardResult
       do {
         result = try await withTaskExecutorPreference(gpuThread) {
           try await TraceTaskLocal.$requestID.withValue(requestID) {
-            try Task.checkCancellation()
-            if slice.contains(where: \.hasMedia) {
-              guard let mlx = backend as? MLXEmbeddingBackend else {
-                throw EmbeddingMediaError.unsupported
-              }
-              return try await mlx.embed(items: slice)
-            }
-            return try await backend.embed(inputs: slice.map { $0.text ?? "" })
+            try await backend.embed(inputs: slice)
           }
         }
       } catch let tooLong as EmbeddingInputTooLong {
@@ -277,11 +239,10 @@ actor EmbeddingHost: ChatRequestHost {
         throw error
       }
       await queue.release()
-      try Task.checkCancellation()
-      try output.append(result.output)
+      rows.append(contentsOf: result.rows)
       realTokens += result.realTokens
     }
-    return EmbeddingForwardResult(output: output.result, realTokens: realTokens)
+    return EmbeddingForwardResult(rows: rows, realTokens: realTokens)
   }
 
   private func recordRequestSpan(

@@ -14,7 +14,7 @@ import LMDToolSupport
 
 extension DevTool {
   var patchedSwiftLM: URL {
-    repoRoot.appendingPathComponent("Products/Patched/SwiftLM")
+    repoRoot.appendingPathComponent("Products/Patched")
   }
 
   func dependencyStamp() throws -> String {
@@ -51,15 +51,10 @@ extension DevTool {
       }
       let dependencies = try dependencyStamp()
       let tag = environment.values["RELEASE_TAG"] ?? ""
-      guard let shader = try swiftLMMetalStamp(dependencies: dependencies),
-        let metal = try metallibStampInputs()
-      else {
-        return nil
-      }
-      let swiftLMStamp = try swiftLMArtifactStamp(dependencies: dependencies, shader: shader)
+      guard let metal = try metallibStampInputs() else { return nil }
       let head = try runCapturedStdout("git", ["rev-parse", "HEAD"]).output
         .trimmingCharacters(in: .whitespacesAndNewlines)
-      let payload = "\(head)\n\(swiftLMStamp)\n\(metal)\n\(tag)"
+      let payload = "\(head)\n\(dependencies)\n\(metal)\n\(tag)"
       return sha256Hex(of: Data(payload.utf8))
     } catch {
       Output.debug("release build stamp unavailable error=\(error)")
@@ -75,10 +70,6 @@ extension DevTool {
     }
     let requiredPaths =
       productBinaries + [
-        "swiftlm/SwiftLM",
-        "swiftlm/default.metallib",
-        "swiftlm/LICENSE.ggml",
-        "pdf.sb",
         "default.metallib",
         "mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib",
       ]

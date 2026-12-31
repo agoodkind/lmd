@@ -212,7 +212,7 @@ public final class NVEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Send
   static var cacheLimitBytes: Int { configuredEmbeddingCacheLimitBytes() }
 
   /// Shrink the MLX allocator cache under a `hard` battery throttle, restoring
-  /// the configured cap for `none`/`mild`. Mirrors `MLXEmbeddingBackend`.
+  /// the configured cap for `none`/`mild`.
   public func applyPowerThrottle(_ level: PowerThrottleLevel) {
     switch level {
     case .none, .mild:

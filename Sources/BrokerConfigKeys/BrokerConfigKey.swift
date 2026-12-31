@@ -27,8 +27,6 @@ public enum BrokerConfigKey: String, CaseIterable, Sendable {
   case batteryMildPct = "LMD_BATTERY_MILD_PCT"
   case batteryResumePct = "LMD_BATTERY_RESUME_PCT"
   case batteryThrottlePct = "LMD_BATTERY_THROTTLE_PCT"
-  case chatMaxConcurrency = "LMD_CHAT_MAX_CONCURRENCY"
-  case dataDir = "LMD_DATA_DIR"
   case disableXPC = "LMD_DISABLE_XPC"
   case embedBatchMaxRows = "LMD_EMBED_BATCH_MAX_ROWS"
   case embedBatchTokenBudget = "LMD_EMBED_BATCH_TOKEN_BUDGET"
@@ -44,19 +42,12 @@ public enum BrokerConfigKey: String, CaseIterable, Sendable {
   case hostShutdownSeconds = "LMD_HOST_SHUTDOWN_SECONDS"
   case idleMinutes = "LMD_IDLE_MINUTES"
   case idleSweepSeconds = "LMD_IDLE_SWEEP_SECONDS"
-  case macmonBinary = "LMD_MACMON_BINARY"
-  case macmonPort = "LMD_MACMON_PORT"
   case mlxCacheLimitGB = "LMD_MLX_CACHE_LIMIT_GB"
   case port = "LMD_PORT"
   case powerSampleSeconds = "LMD_POWER_SAMPLE_SECONDS"
   case preemptionCooldownMillis = "LMD_PREEMPTION_COOLDOWN_MILLIS"
   case prometheusMetrics = "LMD_PROMETHEUS_METRICS"
-  case promptCacheEnabled = "LMD_PROMPT_CACHE_ENABLED"
-  case promptCacheMaxTokens = "LMD_PROMPT_CACHE_MAX_TOKENS"
   case reserveGB = "LMD_RESERVE_GB"
-  case sampleInterval = "LMD_SAMPLE_INTERVAL"
-  case swiftlmBinary = "LMD_SWIFTLM_BINARY"
-  case usageEnabled = "LMD_USAGE_ENABLED"
 
   public var tomlKey: String { String(rawValue.dropFirst("LMD_".count)).lowercased() }
 }
@@ -81,12 +72,10 @@ public func defaultBrokerEnvironment(
 
 /// The default string value for one configuration key. A blank string is the
 /// explicit "auto" request for the auto-capable keys (`embedBatchTokenBudget`,
-/// `promptCacheMaxTokens`, `mlxCacheLimitGB`), which `BrokerConfig` accepts.
+/// `mlxCacheLimitGB`), which `BrokerConfig` accepts.
 private func defaultBrokerConfigValue(for key: BrokerConfigKey) -> String {
   switch key {
   case .prometheusMetrics: return "false"
-  case .macmonBinary: return "/opt/homebrew/bin/macmon"
-  case .macmonPort: return "8765"
   case .powerSampleSeconds: return "15"
   case .admissionMaxWaiters: return "256"
   case .admissionWaitMillis: return "120000"
@@ -98,8 +87,6 @@ private func defaultBrokerConfigValue(for key: BrokerConfigKey) -> String {
   case .host: return "localhost"
   case .port: return "5400"
   case .reserveGB: return "20"
-  case .swiftlmBinary: return "/usr/bin/true"
-  case .chatMaxConcurrency: return "4"
   case .embeddingMaxConcurrency: return "4"
   case .embedBatchTokenBudget: return ""
   case .embedBatchMaxRows: return "256"
@@ -114,11 +101,6 @@ private func defaultBrokerConfigValue(for key: BrokerConfigKey) -> String {
   case .disableXPC: return "0"
   case .idleMinutes: return "15"
   case .embeddingIdleMinutes: return "60"
-  case .dataDir: return "/tmp"
-  case .sampleInterval: return "15"
-  case .promptCacheMaxTokens: return ""
-  case .promptCacheEnabled: return "true"
   case .mlxCacheLimitGB: return "2"
-  case .usageEnabled: return "false"
   }
 }

@@ -1,5 +1,5 @@
 {
-  "originHash" : "c774b469d697aa69c02797b7f98d87b0450769c92ca9e76cc33df333d5436ae8",
+  "originHash" : "a46e3fc8e2e6989c1bbbdd6e35d3c36bf2846796c7d58d2768b7b848cc5908a7",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -74,15 +74,6 @@
       }
     },
     {
-      "identity" : "macos-smc-fan",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/agoodkind/macos-smc-fan.git",
-      "state" : {
-        "branch" : "main",
-        "revision" : "05e3c9ceab97f64850c67ca1881d605eddb3563b"
-      }
-    },
-    {
       "identity" : "nimble",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Quick/Nimble.git",
@@ -98,15 +89,6 @@
       "state" : {
         "revision" : "87e50f483c54e6efd60e885f7f5aa946cee68023",
         "version" : "1.2.1"
-      }
-    },
-    {
-      "identity" : "swift-argument-parser",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-argument-parser",
-      "state" : {
-        "revision" : "6a52f3251125d74daf04fcbd5e6f08a75d074382",
-        "version" : "1.8.2"
       }
     },
     {

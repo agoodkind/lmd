@@ -6,7 +6,7 @@ Operating manual for any agent working in this repo. Source-of-truth files own t
 
 ## 1. What this repo is
 
-`lmd` is a macOS-native LM Studio replacement. It ships an XPC broker (`lmd-serve`) registered as a per-user `LaunchAgent`, a CLI dispatcher (`lmd`), a TUI, a benchmark harness, and a TUI QA driver. Every target shares the `Sources/AppLogger` module and a strict os.Logger discipline. Distribution is bare codesigned and notarized CLIs, with no `.app` or `.pkg` yet.
+LMD runs local video inference and NV-Embed on macOS. The LaunchAgent starts the broker. The command line client controls it over XPC. Each loaded model runs in a separate host.
 
 The project targets Apple platforms only, declared by `platforms: [.macOS(...)]` in `Package.swift`. It uses Apple frameworks first: XPC for interprocess communication, `os.Logger` for logging, `OSSignposter` for performance, `launchd` for service lifecycle, and `notarytool` for distribution.
 
@@ -21,11 +21,10 @@ Edit the source of truth, not this file.
 | Build, test, install, sign, notarize implementation | [LMD developer tool](Tools/lmd-dev/) |
 | Build and lint entry points | [Makefile](Makefile) and the shared swift-mk binary |
 | Local-machine signing config (gitignored) | `config/signing.env` (template: `config/signing.env.example`) |
-| SwiftLM chat backend | [Dependency preparation](Tools/prepare-sources/main.swift) and [SwiftLM build](Tools/lmd-dev/DevTool+SwiftLM.swift) |
+| MLX dependencies | [Dependency preparation](Tools/prepare-sources/main.swift) |
 | LaunchAgent plist | `deploy/io.goodkind.lmd.serve.plist.example` |
 | CI build and test pipeline | `.github/workflows/ci.yml` |
 | CI release pipeline (sign, notarize, tag, release) | `.github/workflows/release.yml` |
-| Active design notes | `Documentation/Plans/*.md` |
 | User-facing overview | `README.md` |
 | Feature inventory | Update [FEATURES.md](FEATURES.md) when a feature changes or its merge status changes. |
 | Using and observing a running lmd | `Documentation/Guides/Operations.md` |
@@ -42,43 +41,16 @@ If you find yourself enumerating targets, categories, or filenames in prose, lin
 - Do not write application logs to files. Every plist sets `StandardOutPath` to `/dev/null`, and operators read logs with `log stream --subsystem io.goodkind.lmd`. `StandardErrorPath` points at a real file under `~/Library/Logs/` so Swift runtime crash banners survive long enough to diagnose, because the os.Logger pipeline does not capture stderr. Those banners include `Fatal error:`, `Precondition failed:`, and native `SIGSEGV` from MLX or NIO.
 - Keep `library` targets pure. Put long-lived state, sockets, file IO, and process spawning in `Sources/lmd-serve` or its dedicated subsystems, never in a `library` target.
 
-### 3.1 Model-host processes and chat
+### 3.1 Model hosts
 
-The broker starts one model host per loaded model. Clients use the control service to ask the broker for work. The broker uses a separate XPC service to call each host and monitors the memory that each child process uses.
+The broker starts an embedding or video host and monitors its memory usage. Each host performs inference directly on a dedicated GPU thread. Keep the NV-Embed attention mask, mean pooling and normalization consistent across batch sizes.
 
-Embedding and video hosts run their models directly. The chat host starts SwiftLM and sends OpenAI requests over loopback HTTP. SwiftLM implements the response stream in its executable. Its library does not expose that server.
+The video route samples local files before generation. Register the Gemma 4 processor before opening the checkpoint. Preserve each frame’s timestamp and avoid a second sampling pass.
 
-LMD registers Flint, Kimi K2, Kimi K3, Kimi K3.1 and DeepSeek V4 through the public text model registry. It registers text and vision models for MiniMax M3, DeepSeek V4.1 and GLM-5 Next. LMD registers vision models and processors for GLM-4V, including GLM-4.5V. LMD also registers Inkling, OCR and Qwen3 Omni. Inkling and Qwen3 Omni share the library's Qwen2 message formatter.
+### 3.2 Build MLX
 
-Register the models before opening a checkpoint. LMD registers MiMo V2 for text. The server uses the library's Flash-Next decoder for text and vision. LMD registers Qwen4 MoE separately for expert streaming, GGUF loading and per-request cache state.
+Run `make prepare-sources` to verify the pinned archives and reconstruct both MLX packages. The Metal allocator patch groups nearby allocation sizes for reuse. The model library's build patch selects the local MLX package. Edit the patch sources and regenerate the checksums and expected trees before testing.
 
-LMD registers a Gemma 4 video processor. It uses the library's text and image processor and preserves the timestamps of frames that LMD already sampled. Qwen4 and MiniMax M3 use the same frame sampling code.
-
-LMD builds the DeepSeek OCR, DOTS and Qwen3 Omni decoders with its own attention layer. The Unlimited OCR loader checks the local tokenizer. Register the GGUF vision loader before opening a multimodal GGUF checkpoint.
-
-The server and embedding host register ModernBERT. The embedding host also registers SigLIP and Qwen2 code embeddings.
-
-LMD implements scoring, sampling penalties and prompt storage. It validates recurrent cache dimensions before restoring a prompt. The model library checks whether the cache format supports that operation.
-
-LMD checks the checkpoint architecture before loading a decision model. It uses the library's loader for D1 and D1 Omni.
-
-SwiftLM binds the listening socket, manages the live model and writes streaming responses. LMD registers the routes, validates requests and selects a batcher. It counts tokens before SwiftLM decodes them into text. A fragment can include several tokens. DFlash reports the terminal token separately. The server excludes that token from completion and reasoning counts.
-
-### 3.2 Build SwiftLM
-
-Run `make prepare-sources` to reconstruct the dependencies from the pinned archives. The preparation tool checks each patch against its checksum and verifies the resulting Git tree. On macOS it also runs the `mlx-swift` kernel generator and verifies the generated files. Edit the original sources in LMD. The next preparation replaces the generated files.
-
-The build patches link each feature to its compilation target. SwiftLM compiles [LMD's server extensions](Packages/Inference/) with its request and draft types. The model library compiles [LMD's model extensions](Packages/LMDModels/Sources/) with its decoder layers, cache updates and sampling state. Keep upstream edits limited to integration points and required compatibility fixes. The SwiftLM build excludes the upstream benchmark and audio profiling examples that require different model APIs.
-
-Run `make build` to stage the SwiftLM executable, its Metal library and the GGML license. [LMDGGUF](Packages/LMDGGUF/) supplies the license, maps checkpoint files, validates tensor layouts, decodes weights on the CPU and estimates temporary memory. [LMDWeights](Packages/LMDWeights/) implements Qwen4 layers, expert reads and GGUF tensor conversion with MLX.
-
-The server uses [LMDModels](Packages/LMDModels/) for vision and decision scoring. It uses the model library's draft iterator for multi-token prediction. The draft tests use checkpoint configurations from LMD and inspect the library's cache with a test-only import.
-
-Compile the expert streaming settings in MLXInferenceCore. Both the inference engine and the server read those settings. The SwiftLM target compiles LMD's command options and route handlers alongside the executable's internal request types. LMD observes the library's token loop to report usage and token probabilities. LMDServing combines Qwen4 cache rows for draft verification.
-
-When the server selects an attention format, LMD registers its cache types with the model library. The library uses this registry to create new layers and reopen saved prompts.
-
-Before reusing a binary, the build checks the dependency versions, the linked sources and each local package manifest. Keep the model host and SwiftLM on the same MLX revisions.
 
 ## 4. Build and toolchain
 
@@ -132,7 +104,7 @@ Every interpolated value requires an explicit privacy annotation. Default-privat
 |---|---|
 | `log.debug` | High-frequency inner-loop events, discarded by default in release. |
 | `log.info` | Operational events worth remembering, not surfaced. |
-| `log.notice` | Operator-visible events: request proxied, model loaded, bench cell completed. |
+| `log.notice` | Report events such as model loads and eviction. |
 | `log.error` | Recoverable failures where the process continues. |
 | `log.fault` | A violated invariant, on a path that should be impossible. |
 
@@ -165,7 +137,6 @@ Older Swift point releases enforce this more strictly than newer ones, so a clea
 ## 7. Tests
 
 - Tests live under `Tests/`, named `<TargetName>Tests` to match the convention `Package.swift` declares.
-- Snapshot tests for the TUI regenerate goldens with `make snapshot-update`.
 - Integration tests that need a live broker check `LMD_XPC_USE_LAUNCHD_DAEMON=1` and skip otherwise. Do not change a test to spawn `lmd-serve` itself, because that path traps inside `XPCListener`.
 - The HTTP smoke test lives in `Tools/lmd-dev.swift` as the `smoke` and `video-smoke` subcommands, invoked through `make smoke` and `make video-smoke`. There are no shell-script smoke runners.
 
@@ -207,7 +178,7 @@ The .p12 must contain exactly one identity, because a full keychain export excee
 - A new library target needs a `.target` in `Package.swift` and a `frameworkTarget` in `Project.swift`, plus a `.testTarget` in both when it needs tests. No other ceremony.
 - A new file starts with `private let log = AppLogger.logger(category: "...")`, before any other declaration.
 - A new plist under `deploy/` sets `StandardOutPath` to `/dev/null` and `StandardErrorPath` to a real file under `~/Library/Logs/`, so Swift runtime crash banners survive.
-- Cross-language scripts live in their own files with the matching extension, such as `.sh` or `.py`, and are invoked from Swift, Make, or another shell. Do not inline a script through a heredoc. The lmd codebase itself targets pure Swift without a shell driver, per `Documentation/Plans/VideoRoutingFinalDecision.md`. This rule covers only the cases where calling another language is unavoidable.
+- Use Swift for the LMD runtime. If a tool requires another language, store the script in its own file and load it at runtime.
 
 ## 11. Anti-patterns to reject on sight
 
@@ -247,10 +218,9 @@ Layer examples:
 - Inspect the upstream default branch directly before authoring a patch. If upstream already ships the change, update the pinned commit in the patch manifest instead of adding a patch.
 - Do not patch a dependency when `lmd` can perform the work through a public API, such as a model registry, or inside an `lmd` helper process.
 - Include a patch in the patch manifest only when `lmd` production code calls every symbol, behavior, and command-line option that the patch adds. Delete any patch that adds symbols, behavior, or options that `lmd` production code does not call.
-- When a patch adds a SwiftLM command-line option, `lmd` production code must pass that option.
 - Start each retained patch with a comment that explains why LMD needs the dependency change. Link each related upstream issue and explain which part of the change it concerns.
 - Reject speculative code, unused helpers, and uncalled fallbacks in patches.
-- When a pull request adds, edits, or removes a patch under [patches/SwiftLM/](patches/SwiftLM/), update sections 3.1 and 3.2 in the same pull request to match the active patch set.
+- Update sections 3.1 and 3.2 when a dependency patch changes host behavior or the build.
 
 The table below contrasts avoidable or stale patches with valid dependency changes.
 
@@ -261,7 +231,6 @@ Dependency patch examples:
 | Add `0012-qwen3-rope.patch` against an older `mlx-swift-lm` pin without checking the upstream default branch, duplicating a RoPE fix that upstream already merged. | Inspect the upstream default branch first. When upstream already contains the RoPE commit, advance `upstream_commit` in the patch manifest instead of adding a patch. |
 | Patch internal loader code in `mlx-swift-lm` to register a custom embedding architecture even though `ModelTypeRegistry` exposes a public registration method. | Register the custom embedding architecture from `lmd` startup code through `ModelTypeRegistry` without patching the dependency. |
 | Patch `Server.swift` to add `--turbo-kv-bits` and a fallback parser. Leave the flag unused in `lmd-model-host`. | Patch `Server.swift` to add `--prompt-cache-disk-mb`. Pass that option from `lmd-model-host` in the same pull request. |
-| Add `patches/SwiftLM/0002-batch-limits.patch` while section 3.2 still claims that `lmd` does not modify SwiftLM. | Update sections 3.1 and 3.2 in the same pull request that adds `patches/SwiftLM/0002-batch-limits.patch` to match the active patch set. |
 
 ### 12.3 Automated tests
 
@@ -290,7 +259,7 @@ Test examples:
 1. Read `Package.swift` for the target graph.
 2. Read `Makefile` for the canonical commands.
 3. Read `.github/workflows/*.yml` for the canonical CI commands.
-4. Read `Documentation/Plans/*.md` for the latest design intent on the subsystem you are modifying.
+4. Check the relevant inference tests before changing a backend.
 5. Re-read this file and find the rule you were about to violate.
 
 <!-- swift-mk:begin -->

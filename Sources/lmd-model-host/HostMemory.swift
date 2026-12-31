@@ -17,7 +17,7 @@ enum HostMemory {
   /// `task_info`; the GPU figures come from MLX's allocator snapshot, where
   /// `activeMemory` is bytes held by live MLXArrays and `cacheMemory` is the
   /// reusable buffer pool not yet returned to the system.
-  static func currentStats() -> BackendStats {
+  static func currentStats() -> BackendFrame {
     var info = mach_task_basic_info()
     var count = mach_msg_type_number_t(
       MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
@@ -28,28 +28,10 @@ enum HostMemory {
     }
     let rss = result == KERN_SUCCESS ? Int64(info.resident_size) : 0
     let snapshot = MLX.Memory.snapshot()
-    return BackendStats(
+    return .stats(
       rssBytes: rss,
       gpuActiveBytes: Int64(snapshot.activeMemory),
-      gpuCacheBytes: Int64(snapshot.cacheMemory),
-      allocator: .init(
-        peakBytes: Int64(snapshot.peakMemory),
-        loadPeakBytes: nil,
-        limitBytes: Int64(MLX.Memory.memoryLimit))
+      gpuCacheBytes: Int64(snapshot.cacheMemory)
     )
-  }
-
-  static func childProcessRSS(processID: pid_t) throws -> Int64 {
-    var info = proc_taskinfo()
-    let expectedSize = Int32(MemoryLayout<proc_taskinfo>.size)
-    let readSize = proc_pidinfo(
-      processID,
-      PROC_PIDTASKINFO,
-      0,
-      &info,
-      expectedSize
-    )
-    guard readSize == expectedSize else { throw CocoaError(.fileReadUnknown) }
-    return Int64(info.pti_resident_size)
   }
 }

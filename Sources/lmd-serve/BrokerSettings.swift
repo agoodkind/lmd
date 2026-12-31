@@ -123,10 +123,6 @@ func watchBrokerConfig(
       guard data != observed else { continue }
       observed = data
       let candidate = try loadBrokerConfig(from: data)
-      _ = try FanCoordinatorConfig.load(from: data)
-      guard FileManager.default.isExecutableFile(atPath: candidate.swiftlmBinary) else {
-        throw ConfigReloadError.binary(candidate.swiftlmBinary)
-      }
       if settings.applyLiveSettings(candidate) {
         log.notice("config.reloaded path=\(startup.url.path, privacy: .public)")
         continue
@@ -218,7 +214,6 @@ private func closeConfigHandle(_ handle: FileHandle) {
 // MARK: - ConfigReloadError
 
 private enum ConfigReloadError: LocalizedError {
-  case binary(String)
   case executable
   case port(Int, Int32)
   case usage
@@ -226,8 +221,6 @@ private enum ConfigReloadError: LocalizedError {
   var errorDescription: String? {
     switch self {
     case .usage: return "Usage: lmd-serve [--config /path/to/config.toml]"
-    case .binary(let path):
-      return "\(BrokerConfigKey.swiftlmBinary.tomlKey) is not executable at \(path)"
     case let .port(port, error):
       return "Cannot bind broker port \(port): \(String(cString: strerror(error)))"
     case .executable: return "Cannot determine the lmd-serve executable path"

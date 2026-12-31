@@ -6,7 +6,7 @@
 //  Copyright © 2026, all rights reserved.
 //
 //  Tiny in-process pub/sub. Producers publish structured events; the
-//  broker's `/swiftlmd/events` route and the TUI's EventsTab subscribe.
+//  broker's `/swiftlmd/events` route and XPC clients subscribe.
 //  Keeps the last N events in a ring so a late subscriber can backfill.
 //
 
@@ -51,13 +51,6 @@ public struct BrokerEvent: Sendable, Hashable, Codable {
         kind: .modelLoaded,
         model: modelID,
         message: "spawned \(kind.rawValue) model=\(modelID)",
-        ts: ts
-      )
-    case let .modelReleased(modelID, kind):
-      self.init(
-        kind: .modelUnloaded,
-        model: modelID,
-        message: "released \(kind.rawValue) model=\(modelID)",
         ts: ts
       )
     case .modelUnloaded(let modelID, let kind):

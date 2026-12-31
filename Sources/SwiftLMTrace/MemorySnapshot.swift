@@ -17,7 +17,7 @@ import MLXLMCommon
 /// Active, cache, and peak byte counts reported by `MLX.Memory.snapshot()`.
 ///
 /// `MLX.Memory` is process-global, not per-backend, so the same accessor
-/// works for chat, embedding, and video backends in the same `lmd-serve`
+/// works for embedding and video backends in the same `lmd-serve`
 /// process.
 public struct MemorySnapshot: Sendable, Equatable {
   public let active: Int

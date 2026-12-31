@@ -1,4 +1,4 @@
-# Prepare the local patched dependency packages under Products/Patched/SwiftLM.
+# Prepare the local patched dependency packages under Products/Patched.
 # Make runs Tools/prepare-sources/main.swift only when patches/manifest.json,
 # a patch file under patches/, or the preparation script changes, or when any
 # generated Package.swift file is missing. Listing the patches directories as
@@ -6,8 +6,8 @@
 PATCH_STAMP := Products/Patched/inputs
 PATCH_INPUTS := Tools/prepare-sources/main.swift patches/manifest.json patches \
   $(wildcard patches/*/ patches/*/*.patch)
-PATCH_PACKAGES := $(addprefix Products/Patched/SwiftLM/,\
-  Package.swift mlx-swift/Package.swift mlx-swift-lm/Package.swift)
+PATCH_PACKAGES := $(addprefix Products/Patched/,\
+  mlx-swift/Package.swift mlx-swift-lm/Package.swift)
 
 .PHONY: prepare-sources
 prepare-sources: $(PATCH_STAMP)

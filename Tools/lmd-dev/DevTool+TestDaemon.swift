@@ -33,11 +33,7 @@ private let testOTLPMetricIntervalDefault = "2000"
 
 // MARK: - TestDaemonIdentity
 
-/// Resolved identity for the isolated test daemon. Distinct launchd label,
-/// Mach service pair, port, and data dir keep it from ever colliding with the
-/// production daemon on :5400. The render inputs (serve binary, SwiftLM binary)
-/// resolve separately in `testDaemonUp`, so down/status/restart/logs work even
-/// when no build is staged.
+/// The test daemon uses separate Mach services and a separate HTTP port.
 struct TestDaemonIdentity {
   let port: Int
   let label: String
@@ -96,7 +92,7 @@ extension DevTool {
     if let override = env["LMD_TEST_DATA_DIR"], !override.isEmpty {
       dataDir = URL(fileURLWithPath: override).standardizedFileURL
     } else {
-      dataDir = repoRoot.appendingPathComponent(".claude/tmp/lmd-test/data")
+      dataDir = fileManager.temporaryDirectory.appendingPathComponent("io.goodkind.lmd.test/data")
     }
     let workDir = dataDir.deletingLastPathComponent()
     return TestDaemonIdentity(
@@ -131,19 +127,9 @@ extension DevTool {
     )
   }
 
-  /// Use the test override, the configured SwiftLM binary, or the installed binary.
-  private func resolveTestSwiftLMBinary() throws -> String {
-    if let value = environment.values["LMD_SWIFTLM_BINARY"], !value.isEmpty {
-      return value
-    }
-    let overrides = try LMDConfigFile.brokerOverrides(from: LMDConfigFile.read())
-    return overrides[.swiftlmBinary]
-      ?? prefixDirectory().appendingPathComponent("bin/swiftlm/SwiftLM").path
-  }
-
   /// Write the test daemon configuration and point its LaunchAgent at that file.
   private func renderTestPlist(
-    identity: TestDaemonIdentity, template: URL, servePath: URL, swiftLMBinary: String
+    identity: TestDaemonIdentity, template: URL, servePath: URL
   ) throws {
     Output.debug("renderTestPlist label=\(identity.label) plist=\(identity.renderedPlist.path)")
     let env = environment.values
@@ -151,8 +137,6 @@ extension DevTool {
     try LMDConfigFile.writeBrokerOverrides(
       [
         .port: String(identity.port),
-        .dataDir: identity.dataDir.path,
-        .swiftlmBinary: swiftLMBinary,
         .reserveGB: "8",
         .batteryThrottlePct: env["LMD_TEST_BATTERY_THROTTLE_PCT"] ?? testBatteryThrottleDefault,
         .batteryMildPct: env["LMD_TEST_BATTERY_MILD_PCT"] ?? testBatteryMildDefault,
@@ -166,6 +150,7 @@ extension DevTool {
       ("{{CONTROL_SERVICE}}", identity.controlService),
       ("{{HOST_SERVICE}}", identity.hostService),
       ("{{LMD_SERVE_PATH}}", servePath.path),
+      ("{{MODEL_ROOTS}}", env["LMD_MODEL_ROOTS_JSON"] ?? "[]"),
       ("{{LMD_CONFIG_PATH}}", configURL.path),
       ("{{STDERR_LOG}}", identity.stderrLog.path),
       ("{{OTEL_EXPORTER_OTLP_ENDPOINT}}", env["OTEL_EXPORTER_OTLP_ENDPOINT"] ?? ""),
@@ -181,7 +166,10 @@ extension DevTool {
       ),
     ]
     for (placeholder, value) in substitutions {
-      contents = contents.replacingOccurrences(of: placeholder, with: value)
+      let escaped = value.replacingOccurrences(of: "&", with: "&amp;")
+        .replacingOccurrences(of: "<", with: "&lt;")
+        .replacingOccurrences(of: ">", with: "&gt;")
+      contents = contents.replacingOccurrences(of: placeholder, with: escaped)
     }
     try contents.write(to: identity.renderedPlist, atomically: true, encoding: .utf8)
   }
@@ -247,10 +235,8 @@ extension DevTool {
     Output.debug("testDaemonUp")
     let identity = try resolveTestDaemonIdentity()
     let servePath: URL
-    let swiftLMBinary: String
     if let staged {
       servePath = staged.appendingPathComponent("lmd-serve")
-      swiftLMBinary = staged.appendingPathComponent("swiftlm/SwiftLM").path
       for name in ["lmd-serve", "lmd-model-host"] {
         let path = staged.appendingPathComponent(name).path
         guard fileManager.isExecutableFile(atPath: path) else {
@@ -259,10 +245,6 @@ extension DevTool {
       }
     } else {
       servePath = try resolveTestServeBinary()
-      swiftLMBinary = try resolveTestSwiftLMBinary()
-    }
-    guard fileManager.isExecutableFile(atPath: swiftLMBinary) else {
-      throw ToolError.failure("LMD_SWIFTLM_BINARY not executable: \(swiftLMBinary)")
     }
     let template = repoRoot.appendingPathComponent(
       "deploy/io.goodkind.lmd.serve.test.plist.template")
@@ -270,21 +252,23 @@ extension DevTool {
       throw ToolError.failure("missing template: \(template.path)")
     }
 
-    try fileManager.createDirectory(at: identity.dataDir, withIntermediateDirectories: true)
-    try renderTestPlist(
-      identity: identity, template: template, servePath: servePath, swiftLMBinary: swiftLMBinary)
-
-    // Replace any prior instance so a stale agent never lingers. The bootout
-    // returns before launchd drops the label, so poll until it is gone before
-    // bootstrapping, the same race the production startServe guards against.
     if isServiceLoaded(identity.serviceTarget) {
       bootoutBestEffort(identity.serviceTarget)
       waitForServiceUnload(identity.serviceTarget, timeoutSeconds: serviceUnloadTimeoutSeconds)
     }
+    // launchd can deny access to executables and logs on removable volumes.
+    let local = identity.dataDir.appendingPathComponent("bin")
+    try fileManager.createDirectory(at: local, withIntermediateDirectories: true)
+    let source = servePath.deletingLastPathComponent()
+    for name in ["lmd-serve", "lmd-model-host", "default.metallib", "mlx-swift_Cmlx.bundle"] {
+      try copyReplacingItem(
+        at: source.appendingPathComponent(name), to: local.appendingPathComponent(name))
+    }
+    let executable = local.appendingPathComponent("lmd-serve")
+    try renderTestPlist(identity: identity, template: template, servePath: executable)
     try writeLine("  bootstrapping \(identity.label) on :\(identity.port)")
-    try writeLine("    serve   = \(servePath.path)")
+    try writeLine("    serve   = \(executable.path)")
     try writeLine("    data    = \(identity.dataDir.path)")
-    try writeLine("    swiftlm = \(swiftLMBinary)")
     try runPassthrough("launchctl", ["bootstrap", identity.domain, identity.renderedPlist.path])
 
     if waitTestHealth(identity) {

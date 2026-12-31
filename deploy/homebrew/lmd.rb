@@ -1,5 +1,5 @@
 ##
-# Homebrew formula for the `lmd` LM Studio replacement.
+# Homebrew formula for LMD.
 #
 # Install via a tap:
 #   brew tap agoodkind/tap
@@ -11,7 +11,7 @@
 # from `main`.
 ##
 class Lmd < Formula
-  desc "Single-binary LM Studio replacement for Apple Silicon (broker + TUI + bench + QA)"
+  desc "Local video inference and NVIDIA embeddings on Apple silicon"
   homepage "https://github.com/agoodkind/lmd"
   license "MIT"
 
@@ -27,24 +27,15 @@ class Lmd < Formula
   depends_on macos: :tahoe
 
   def install
-    system "swift", "build",
-           "--disable-sandbox",
-           "-c", "release"
-
-    build_dir = ".build/release"
-
-    # Dispatcher plus every sibling binary it execs into.
-    bin.install "#{build_dir}/lmd"
-    bin.install "#{build_dir}/lmd-serve"
-    bin.install "#{build_dir}/lmd-tui"
-    bin.install "#{build_dir}/lmd-bench"
-    bin.install "#{build_dir}/lmd-qa"
+    system "make", "build", "CONFIG=Release"
+    build_dir = "Products/Build/Release"
+    bin.install "#{build_dir}/lmd", "#{build_dir}/lmd-serve", "#{build_dir}/lmd-model-host"
+    bin.install "#{build_dir}/default.metallib", "#{build_dir}/mlx-swift_Cmlx.bundle"
 
     # LaunchAgent template. Users copy it into
     # ~/Library/LaunchAgents/ and bootstrap manually. Homebrew does
     # not install into that path on its own.
     (share/"lmd").install "deploy/io.goodkind.lmd.serve.plist.example"
-    (share/"lmd").install "Documentation/Plans" => "plan"
   end
 
   def caveats
@@ -59,16 +50,12 @@ class Lmd < Formula
       Tail unified logs:
         log stream --subsystem io.goodkind.lmd --info
 
-      Foreground run:
-        lmd serve                 # OpenAI broker + sampler + fan control on :5400
-        lmd tui                   # multi-tab dashboard
-        lmd bench run <cfg.toml>  # benchmark orchestrator
+      Run lmd status to inspect loaded models.
     EOS
   end
 
   test do
     # Minimum viable sanity: the binary starts, prints help, exits 0.
     assert_match "lmd", shell_output("#{bin}/lmd --help")
-    assert_match "lmd", shell_output("#{bin}/lmd --version")
   end
 end

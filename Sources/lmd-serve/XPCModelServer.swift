@@ -30,12 +30,6 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
   private let hostService: String
   private let pending: PendingSpawns<XPCModelServer>
   private let spawnToken = UUID().uuidString
-  private let swiftLMBinaryPath: String?
-  private let swiftLMLogPath: String?
-  private let contextLength: Int?
-  private let cappedModelType: String?
-  private let promptLimit: Int?
-  private let chatOptions: ChatLoadOptions?
   // Sampling rate forwarded to a video host so it samples frames at the rate the
   // model's preprocessor expects. nil for non-video kinds.
   private let videoSamplingFPS: Double?
@@ -51,42 +45,25 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
   private var isReady = false
   private var exited = false
   private var stopping = false
-  private let termination = AsyncStream<Void>.makeStream()
   private var streams: [UUID: AsyncThrowingStream<BackendFrame, Error>.Continuation] = [:]
 
   init(
     descriptor: ModelDescriptor,
-    weightBytes: Int64,
     kind: BackendKind,
     hostBinaryPath: String,
     hostService: String,
     pending: PendingSpawns<XPCModelServer>,
-    swiftLMBinaryPath: String? = nil,
-    swiftLMLogPath: String? = nil,
-    contextLength: Int? = nil,
-    promptLimit: Int? = nil,
-    chatOptions: ChatLoadOptions? = nil,
     videoSamplingFPS: Double? = nil,
     embeddingTuning: EmbeddingHostTuning? = nil,
     shutdownSeconds: Int = 5
   ) {
     self.modelID = descriptor.id
-    self.sizeBytes = weightBytes
-    self.chatOptions = chatOptions
+    self.sizeBytes = descriptor.sizeBytes
     self.kind = kind
     self.modelPath = descriptor.path
     self.hostBinaryPath = hostBinaryPath
     self.hostService = hostService
     self.pending = pending
-    self.swiftLMBinaryPath = swiftLMBinaryPath
-    self.swiftLMLogPath = swiftLMLogPath
-    self.contextLength = contextLength
-    if kind == .chat, contextLength != nil {
-      cappedModelType = Self.readModelType(at: descriptor.path)
-    } else {
-      cappedModelType = nil
-    }
-    self.promptLimit = promptLimit
     self.videoSamplingFPS = videoSamplingFPS
     self.embeddingTuning = embeddingTuning
     self.shutdownSeconds = shutdownSeconds
@@ -125,13 +102,11 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
       readyContinuation = nil
       lock.unlock()
       cont?.resume()
-    case let .stats(rss, active, cache, allocator):
+    case let .stats(rss, active, cache):
       lock.lock()
-      lastStats = BackendStats(
-        rssBytes: rss, gpuActiveBytes: active, gpuCacheBytes: cache, allocator: allocator)
+      lastStats = BackendStats(rssBytes: rss, gpuActiveBytes: active, gpuCacheBytes: cache)
       lock.unlock()
-    case .responseStarted(let id, _, _), .chunk(let id, _), .vectors(let id, _, _),
-      .matrices(let id, _, _, _),
+    case .chunk(let id, _), .vectors(let id, _, _),
       .usage(let id, _, _):
       lock.lock()
       let cont = streams[id]
@@ -171,10 +146,6 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     let token = spawnToken
 
     let proc = Process()
-    if kind == .embedding {
-      EmbeddingTuningResolver.configurePrecision(
-        for: proc, modelType: Self.readModelType(at: modelPath))
-    }
     proc.terminationHandler = { [weak self, pending] _ in
       self?.hostExited()
       pending.drop(token: token)
@@ -188,27 +159,8 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
       "--kind", kind.rawValue,
       "--host-service", hostService,
     ]
-    if let chatOptions {
-      let encoded = try JSONEncoder().encode(chatOptions)
-      guard let json = String(data: encoded, encoding: .utf8) else {
-        throw ModelServerError.spawnFailed(modelID: modelID, message: "Invalid chat options")
-      }
-      arguments += ["--chat-options", json]
-    }
     if let videoSamplingFPS {
       arguments.append(contentsOf: ["--video-sampling-fps", String(videoSamplingFPS)])
-    }
-    if let swiftLMBinaryPath {
-      arguments.append(contentsOf: ["--swiftlm-binary", swiftLMBinaryPath])
-    }
-    if let swiftLMLogPath {
-      arguments.append(contentsOf: ["--swiftlm-log-path", swiftLMLogPath])
-    }
-    if let contextLength {
-      arguments.append(contentsOf: ["--context-length", String(contextLength)])
-    }
-    if let promptLimit {
-      arguments += ["--max-prompt-tokens", String(promptLimit)]
     }
     if let embeddingTuning {
       arguments.append(contentsOf: [
@@ -274,12 +226,6 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     }
   }
 
-  func waitForExit() async throws {
-    var iterator = termination.stream.makeAsyncIterator()
-    _ = await iterator.next()
-    try Task.checkCancellation()
-  }
-
   private func hostExited() {
     let error = ModelServerError.sessionLost(modelID: modelID)
     lock.lock()
@@ -292,7 +238,6 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     lock.unlock()
     ready?.resume(throwing: error)
     for stream in outstanding.values { stream.finish(throwing: error) }
-    termination.continuation.finish()
     log.info("host.exited model=\(self.modelID, privacy: .public)")
   }
 
@@ -301,32 +246,6 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
 // MARK: - XPCModelServer
 
 extension XPCModelServer {
-  private static func readModelType(at path: String) -> String? {
-    struct Configuration: Decodable {
-      let modelType: String
-    }
-    let directory = URL(fileURLWithPath: path)
-    guard directory.hasDirectoryPath else { return nil }
-    let decoder = JSONDecoder()
-    decoder.keyDecodingStrategy = .convertFromSnakeCase
-    do {
-      let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
-      return try decoder.decode(Configuration.self, from: data).modelType
-    } catch {
-      log.debug("host.cache_model_type_unavailable")
-      return nil
-    }
-  }
-
-  func cachePolicy(for request: PreparedChatRequest) -> RequestActivity.CachePolicy? {
-    guard kind == .chat else { return nil }
-    return RequestActivity.CachePolicy(
-      request: request,
-      options: chatOptions,
-      contextLength: contextLength,
-      modelType: cappedModelType)
-  }
-
   func send(_ request: BackendRequest) -> AsyncThrowingStream<BackendFrame, Error> {
     AsyncThrowingStream { continuation in
       let id = request.requestID
@@ -337,7 +256,7 @@ extension XPCModelServer {
             throw ModelServerError.sessionLost(modelID: modelID)
           }
           guard streams[id] == nil else {
-            throw ModelServerChatError.hostFailed(message: "Duplicate request ID.")
+            throw ModelServerError.sessionLost(modelID: modelID)
           }
           streams[id] = continuation
           return session
@@ -441,9 +360,7 @@ extension XPCModelServer {
       return nil
     }
     proc.terminate()
-    // Grace window: the helper's SIGTERM handler reaps its SwiftLM child and
-    // exits. Only SIGKILL if it overstays. Run off the actor so teardown never
-    // blocks. Check the original process before signaling its PID after the grace period.
+    // Check the original process before signaling its PID after the grace period.
     let pid = proc.processIdentifier
     let modelID = self.modelID
     let grace = TimeInterval(shutdownSeconds)

@@ -12,11 +12,6 @@ import LMDToolSupport
 
 // MARK: - Product constants
 
-let compatibilityCommandLinks = [
-  "lmd-tui": "lmd",
-  "lmd-bench": "lmd",
-  "lmd-qa": "lmd",
-]
 let defaultBundleIdentifierPrefix = "io.goodkind.lmd"
 let defaultVideoModel = "mlx-community/Qwen2.5-VL-32B-Instruct-4bit"
 let supportedVideoExtensions: Set<String> = [
@@ -93,7 +88,7 @@ final class DevTool: Sendable {
     switch command {
     case "help", "--help", "-h":
       try help()
-    case "build", "build-swiftlm", "debug":
+    case "build", "debug":
       throw ToolError.usage("Run make build to check lint before compiling LMD.")
     case "compile":
       try build(configuration: configuration(from: rest.first, defaultValue: "Release"))
@@ -101,8 +96,6 @@ final class DevTool: Sendable {
       try test()
     case "test-integration":
       try testIntegration()
-    case "snapshot-update":
-      try snapshotUpdate()
     case "clean":
       try clean()
     case "install":
@@ -128,10 +121,6 @@ final class DevTool: Sendable {
       try testDaemon(rest)
     case "run-serve":
       try runBuiltBinary("lmd-serve")
-    case "run-tui":
-      try runBuiltCommand(["tui"])
-    case "run-bench":
-      try runBuiltCommand(["bench"])
     default:
       return false
     }
@@ -161,10 +150,6 @@ final class DevTool: Sendable {
       try verifyReleasePackage()
     case "verify-archives":
       try verifyArchives()
-    case "verify-registry":
-      try verifyRegistry()
-    case "tui-qa":
-      try tuiQA(target: rest.first)
     case "log-smoke":
       try logSmoke()
     case "preflight":
@@ -240,7 +225,6 @@ final class DevTool: Sendable {
         verify-build-reuse      check unchanged staged hashes and modification times
         verify-package          check the staged Release ZIP and signatures
         verify-archives         check package restoration and reject corrupt inputs
-        verify-registry         compare factory keys with the pinned registry reference
         video-smoke             verify video acceptance with LMD_VIDEO_SAMPLE_FILE
         log-smoke               exercise CLI logging and check redactions
         sign                    codesign product CLIs and shader bundle

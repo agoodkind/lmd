@@ -13,11 +13,11 @@ import ArgumentParser
 struct LMDListCommand: ParsableCommand {
   static let configuration = CommandConfiguration(
     commandName: "ls",
-    abstract: "List every model on disk.",
+    abstract: "List supported models on disk.",
     aliases: ["list", "catalog"]
   )
 
-  mutating func run() {
-    listCatalog()
+  mutating func run() throws {
+    try listCatalog()
   }
 }

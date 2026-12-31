@@ -20,11 +20,9 @@ final class BrokerConfigTests: XCTestCase {
         """
         [broker]
         port = 15400
-        sample_interval = 0.25
         battery_highpower_override = false
         """.utf8))
     expect(config.port) == 15_400
-    expect(config.sampleInterval) == 0.25
     expect(config.batteryHighPowerOverride) == false
     expect(config.embeddingMaxConcurrency) == 1
     expect(config.mlxCacheLimitGB).to(beNil())
@@ -38,8 +36,6 @@ final class BrokerConfigTests: XCTestCase {
         [broker]
         idle_minutes = 5
         embedding_idle_minutes = 10
-        prompt_cache_enabled = false
-        prompt_cache_max_tokens = 1024
         """.utf8))
     let restart = try loadBrokerConfig(from: Data("[broker]\nport = 15400".utf8))
     expect(defaults.canApplyLive(live)) == true
@@ -49,7 +45,6 @@ final class BrokerConfigTests: XCTestCase {
   func testRejectsSettingsThatOverflowRuntimeUnits() {
     for setting in [
       "reserve_gb = 8589934592",
-      "sample_interval = 1.0e20",
       "mlx_cache_limit_gb = 8589934592.0",
     ] {
       expect { try loadBrokerConfig(from: Data("[broker]\n\(setting)".utf8)) }
@@ -110,8 +105,6 @@ final class BrokerConfigTests: XCTestCase {
     expect(config.bindHost) == "::1"
     expect(config.port) == 5_400
     expect(config.reserveBytes) == 20 * 1_073_741_824
-    expect(config.swiftlmBinary) == "/usr/bin/true"
-    expect(config.chatMaxConcurrency) == 4
     expect(config.embeddingMaxConcurrency) == 4
     expect(config.embedBatchTokenBudget) == nil
     expect(config.embedBatchMaxRows) == 256
@@ -126,11 +119,6 @@ final class BrokerConfigTests: XCTestCase {
     expect(config.disableXPC) == false
     expect(config.idleMinutes) == 15
     expect(config.embeddingIdleMinutes) == 60
-    expect(config.dataDir) == "/tmp"
-    expect(config.sampleInterval) == (expected: 15, delta: 0.0001)
-    expect(config.promptCacheEnabled) == true
-    expect(config.usageEnabled) == false
-    expect(config.promptCacheMaxTokens) == nil
     expect(config.mlxCacheLimitGB) == 2.0
   }
 
@@ -202,11 +190,11 @@ final class BrokerConfigTests: XCTestCase {
   func testMissingKeysAreAllReported() {
     var env = completeEnvironment()
     env.removeValue(forKey: BrokerConfigKey.port.rawValue)
-    env.removeValue(forKey: BrokerConfigKey.dataDir.rawValue)
+    env.removeValue(forKey: BrokerConfigKey.host.rawValue)
     expectConfigError(env) { configError in
       let keys = Set(configError.problems.map(\.key))
       expect(keys.contains(.port)) == true
-      expect(keys.contains(.dataDir)) == true
+      expect(keys.contains(.host)) == true
     }
   }
 
@@ -307,34 +295,12 @@ final class BrokerConfigTests: XCTestCase {
     }
   }
 
-  func testPromptCacheBlankMeansAuto() throws {
-    let config = try config(completeEnvironment())
-    expect(config.promptCacheMaxTokens) == nil
-    expect(config.effectivePromptCacheMaxTokens) == nil
-  }
-
-  func testPromptCacheDisabledImposesCeiling() throws {
-    var env = completeEnvironment()
-    env[BrokerConfigKey.promptCacheEnabled.rawValue] = "false"
-    let config = try config(env)
-    expect(config.promptCacheEnabled) == false
-    expect(config.effectivePromptCacheMaxTokens) == 8_192
-  }
-
-  func testPromptCacheExplicitValueWins() throws {
-    var env = completeEnvironment()
-    env[BrokerConfigKey.promptCacheMaxTokens.rawValue] = "4096"
-    let config = try config(env)
-    expect(config.promptCacheMaxTokens) == 4_096
-    expect(config.effectivePromptCacheMaxTokens) == 4_096
-  }
-
   func testBlankRequiredKeyIsRejected() {
     var env = completeEnvironment()
-    env[BrokerConfigKey.dataDir.rawValue] = ""
+    env[BrokerConfigKey.host.rawValue] = ""
     expectConfigError(env) { configError in
       let keys = configError.problems.map(\.key)
-      expect(keys.contains(.dataDir)) == true
+      expect(keys.contains(.host)) == true
     }
   }
 }

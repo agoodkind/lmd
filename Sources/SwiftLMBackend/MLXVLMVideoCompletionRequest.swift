@@ -10,15 +10,8 @@
 //
 
 import Foundation
-import LMDModels
 import MLXLMCommon
 import SwiftLMCore
-
-public enum MLXVLMVideoGenerationEvent: Sendable, Equatable {
-  case chunk(String)
-  case info(MLXVLMVideoCompletionInfo)
-  case progress(total: Int, processed: Int, timeMs: Double)
-}
 
 // MARK: - Model descriptor
 
@@ -29,7 +22,7 @@ public struct MLXVLMVideoModelDescriptor: Sendable, Equatable {
   public let sizeBytes: Int64
 
   public var directoryURL: URL {
-    URL(fileURLWithPath: path, isDirectory: !path.lowercased().hasSuffix(".gguf"))
+    URL(fileURLWithPath: path, isDirectory: true)
   }
 
   public init(id: String, displayName: String, path: String, sizeBytes: Int64 = 0) throws {
@@ -68,7 +61,22 @@ public struct MLXVLMVideoCompletionRequest: @unchecked Sendable {
     let repetitionPenalty: Float?
     let seed: Int?
 
+    public var isValid: Bool {
+      let limit: Float = 2
+      if let topP, topP <= 0 || topP > 1 { return false }
+      if let minP, !(0...1).contains(minP) { return false }
+      if let topK, topK < -1 { return false }
+      if let presencePenalty, abs(presencePenalty) > limit { return false }
+      if let frequencyPenalty, abs(frequencyPenalty) > limit { return false }
+      if let repetitionPenalty, repetitionPenalty <= 0 { return false }
+      return true
+    }
+
     func apply(to parameters: inout GenerateParameters) {
+      let minimumTemperature: Float = 0.01
+      if let temperature, temperature > 0 {
+        parameters.temperature = max(temperature, minimumTemperature)
+      }
       if let topP { parameters.topP = topP }
       if let topK { parameters.topK = max(0, topK) }
       if let minP { parameters.minP = minP }
@@ -278,10 +286,7 @@ public struct MLXVLMVideoMessage: Sendable, Equatable {
   public let content: String
   public let videoURLs: [URL]
 
-  public let wavData: [Data]
-
-  public init(role: Role, content: String, videoURLs: [URL] = [], wavData: [Data] = []) {
-    self.wavData = wavData
+  public init(role: Role, content: String, videoURLs: [URL] = []) {
     self.role = role
     self.content = content
     self.videoURLs = videoURLs
@@ -304,7 +309,7 @@ public struct MLXVLMVideoMessage: Sendable, Equatable {
     case .system:
       return .system(content)
     case .user:
-      return .user(content, videos: videos, audios: wavData.map { .data($0, format: "wav") })
+      return .user(content, videos: videos)
     case .assistant:
       return .assistant(content)
     }

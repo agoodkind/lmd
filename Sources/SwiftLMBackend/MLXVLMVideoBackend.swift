@@ -9,7 +9,6 @@
 import AppLogger
 import Foundation
 import Hub
-import LMDModels
 import MLX
 import MLXHuggingFace
 import MLXLMCommon
@@ -19,10 +18,16 @@ import Tokenizers
 
 private let videoLog = AppLogger.logger(category: "MLXVLMVideoBackend")
 
-/// In-process VLM video generation backed by mlx-swift-lm.
-///
-/// The video route samples frames before generation. The Qwen4 processor uses
-/// their presentation times to add timestamps to the prompt.
+// MARK: - MLXVLMVideoGenerationEvent
+
+public enum MLXVLMVideoGenerationEvent: Sendable, Equatable {
+  case chunk(String)
+  case info(MLXVLMVideoCompletionInfo)
+  case progress(total: Int, processed: Int, timeMs: Double)
+}
+
+// MARK: - MLXVLMVideoBackend
+
 public actor MLXVLMVideoBackend {
   public let model: MLXVLMVideoModelDescriptor
   private var container: ModelContainer?
@@ -46,8 +51,9 @@ public actor MLXVLMVideoBackend {
     try Task.checkCancellation()
     videoLog.debug("vlm_video.loading model=\(self.model.id, privacy: .public)")
     let pending = loadTask { url in
-      await LMDModelTypes.register()
-      return try await GGUFVision.loadContainer(
+      await VLMProcessorTypeRegistry.shared.registerProcessorType(
+        "Gemma4Processor", creator: Gemma4VideoProcessor.init)
+      return try await VLMModelFactory.shared.loadContainer(
         from: url, using: VideoTokenizerLoader())
     }
     try await pending?.value
@@ -213,15 +219,12 @@ public actor MLXVLMVideoBackend {
     let settings = VideoGenerationSettings(request: request, context: context, emit: emit)
     let emitText: (String) -> Void = { emit(.chunk($0)) }
     let promptTokenCount = input.text.tokens.size
-    var parameters = settings.parameters
-    let contextLimit =
-      (context.model as? GLM5NextVision)?.maxPositionEmbeddings
-      ?? (context.model as? MiniMaxM3VL)?.configuration.text.maxPositionEmbeddings
-    let maximum = try VideoGenerationSettings.completionLimit(
-      requested: request.maxTokens, prompt: promptTokenCount, context: contextLimit)
-    parameters.maxTokens = maximum
+    let maximum = request.maxTokens
     var iterator = try TokenIterator(
-      input: input, model: Gemma4VideoPrompt.target(for: context.model), parameters: parameters)
+      input: input,
+      model: Gemma4VideoPrompt.target(for: context.model),
+      parameters: settings.parameters,
+      components: settings.components)
     var stops = VideoStopMatcher(request.stopSequences)
 
     var detokenizer = NaiveStreamingDetokenizer(tokenizer: context.tokenizer)
@@ -281,14 +284,7 @@ public actor MLXVLMVideoBackend {
 // MARK: - VideoGenerationSettings
 
 struct VideoGenerationSettings {
-  static func completionLimit(requested: Int, prompt: Int, context: Int?) throws -> Int {
-    guard let context else { return requested }
-    guard prompt < context else {
-      throw VLMError.processing("Shorten the video prompt to leave room for a reply.")
-    }
-    return min(requested, context - prompt)
-  }
-
+  let components: GenerationComponents
   let parameters: GenerateParameters
   let stopIDs: Set<Int>
   let progress: VideoPrefillProgress?
@@ -315,8 +311,15 @@ struct VideoGenerationSettings {
     var sampling = GenerateParameters(
       maxTokens: request.maxTokens, temperature: request.temperature)
     request.sampling?.apply(to: &sampling)
-    sampling.serverPenalties = ServerPenalties.self
-    if request.ignoreEOS { sampling.suppressedTokenIDs = ids }
+    let excluded = ids.filter { $0 >= 0 }
+    if request.ignoreEOS, !excluded.isEmpty {
+      components = GenerationComponents {
+        let processors = [SuppressTokensProcessor(tokenIds: excluded)].compactMap(\.self)
+        return ChainedLogitProcessor(processors: processors)
+      }
+    } else {
+      components = GenerationComponents()
+    }
     progress = request.returnProgress ? VideoPrefillProgress(emit: emit) : nil
     if let progress {
       sampling.prefill.progress = { processed, total in
@@ -454,69 +457,13 @@ struct VideoStopMatcher {
 
 struct VideoTokenizerLoader: MLXLMCommon.TokenizerLoader {
   func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
-    let files = LanguageModelConfigurationFromHub(modelFolder: tokenizerDirectory(in: directory))
-    guard var config = try await files.tokenizerConfig else {
+    let files = LanguageModelConfigurationFromHub(modelFolder: directory)
+    guard let config = try await files.tokenizerConfig else {
       throw Tokenizers.TokenizerError.missingConfig
-    }
-    if let template = config.chatTemplate.string() {
-      let compatible = QwenChatTemplate.compatible(template)
-      if compatible != template {
-        guard var fields = config.dictionary() else {
-          throw Tokenizers.TokenizerError.missingConfig
-        }
-        fields["chat_template"] = .init(compatible)
-        config = Config(fields)
-        videoLog.debug("video.template_adjusted")
-      }
     }
     let tokenizer = try await Tokenizers.PreTrainedTokenizer(
       tokenizerConfig: config, tokenizerData: files.tokenizerData)
-    let adapted = #adaptHuggingFaceTokenizer(tokenizer)
-    guard let template = config.chatTemplate.string() else { return adapted }
-    return TemplateTokenizer(upstream: adapted, template: template)
-  }
-
-  private func tokenizerDirectory(in directory: URL) -> URL {
-    let manager = FileManager.default
-    let filename = "tokenizer.json"
-    if manager.fileExists(atPath: directory.appending(path: filename).path) { return directory }
-    let compatibility = directory.appending(path: "tokenizer-compat", directoryHint: .isDirectory)
-    guard manager.fileExists(atPath: compatibility.appending(path: filename).path) else {
-      return directory
-    }
-    videoLog.debug("video.compatibility_directory_selected")
-    return compatibility
-  }
-
-  private struct TemplateTokenizer: MLXLMCommon.Tokenizer {
-    let upstream: any MLXLMCommon.Tokenizer
-    let template: String
-
-    var bosToken: String? { upstream.bosToken }
-    var eosToken: String? { upstream.eosToken }
-    var unknownToken: String? { upstream.unknownToken }
-
-    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
-      upstream.encode(text: text, addSpecialTokens: addSpecialTokens)
-    }
-
-    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
-      upstream.decode(tokenIds: tokenIds, skipSpecialTokens: skipSpecialTokens)
-    }
-
-    func convertTokenToId(_ token: String) -> Int? { upstream.convertTokenToId(token) }
-    func convertIdToToken(_ id: Int) -> String? { upstream.convertIdToToken(id) }
-
-    func applyChatTemplate(
-      messages: [MLXLMCommon.Message],
-      tools: [MLXLMCommon.ToolSpec]?,
-      additionalContext: MLXLMCommon.Message?
-    ) throws -> [Int] {
-      try upstream.applyChatTemplate(
-        messages: QwenChatTemplate.messages(messages, template: template),
-        tools: tools,
-        additionalContext: additionalContext)
-    }
+    return #adaptHuggingFaceTokenizer(tokenizer)
   }
 }
 
